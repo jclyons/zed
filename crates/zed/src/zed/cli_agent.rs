@@ -598,7 +598,7 @@ pub fn annotate_agent_list(list: &mut serde_json::Value, cx: &App) {
             .map_or(serde_json::Value::Null, Into::into);
         row["stale"] = state.stale.into();
         // BADGES (append-only): chips, whether the thread is open, whether
-        // its `claude attach` session is alive, and the last terminal output
+        // its terminal still runs `claude attach` on a live session, and the last terminal output
         // time (null: the terminal exposes no such timestamp).
         row["badges"] = restore
             .as_ref()

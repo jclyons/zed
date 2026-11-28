@@ -7,12 +7,16 @@
 //! a time, killed after 3 s, always on a background thread, and quiet on any
 //! failure (the badge just disappears).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::{Duration, Instant};
 
 use gpui::{App, AppContext as _, Context, Entity, Global};
 
-use crate::terminal_restore::{agents_json_fetcher_with_timeout, attach_target};
+use crate::agent_panel::{AgentPanel, ForegroundProbe};
+use crate::job_state::JobState;
+use crate::terminal_restore::{
+    agents_json_fetcher_with_timeout, attach_command, attach_target_in_words,
+};
 use crate::terminal_restore_store::TerminalRestoreStore;
 use crate::terminal_thread_metadata_store::TerminalThreadMetadataStore;
 
@@ -71,10 +75,54 @@ pub fn find_session(agents_json: &str, target: &str) -> Option<Option<SessionSta
     Some(found.map(|agent| SessionState::parse(agent.get("state").and_then(|s| s.as_str()))))
 }
 
+/// The `id` (the 8-hex job id, also the `~/.claude/jobs/<id>` dir) of the
+/// session `target` names in `agents_json`.
+pub fn find_session_id(agents_json: &str, target: &str) -> Option<String> {
+    let agents: serde_json::Value = serde_json::from_str(agents_json).ok()?;
+    let target = target.to_lowercase();
+    agents.as_array()?.iter().find_map(|agent| {
+        let matches = ["id", "sessionId", "name"].iter().any(|key| {
+            agent
+                .get(key)
+                .and_then(|value| value.as_str())
+                .is_some_and(|value| {
+                    let value = value.to_lowercase();
+                    value == target
+                        || (*key != "name" && target.len() >= 6 && value.starts_with(&target))
+                })
+        });
+        matches
+            .then(|| agent.get("id")?.as_str().map(str::to_string))
+            .flatten()
+    })
+}
+
+/// What `~/.claude/jobs/<id>/state.json` says: more reliable than `claude
+/// agents --json`, which keeps reporting `blocked` for a session that was
+/// resumed after a restart and has finished. A session needs the user only
+/// when its state is `blocked` AND `needs` is a non-empty string.
+pub fn job_session_state(job: &JobState) -> Option<SessionState> {
+    let state = job.state.as_deref()?;
+    Some(match SessionState::parse(Some(state)) {
+        SessionState::Blocked if job.has_needs() => SessionState::Blocked,
+        // Blocked with nothing pending: not waiting.
+        SessionState::Blocked => SessionState::Done,
+        _ if state == "idle" => SessionState::Done,
+        other => other,
+    })
+}
+
+/// Reads `<jobs_dir>/<id>/state.json`. `None`: missing or unreadable.
+pub fn read_job_state(jobs_dir: &std::path::Path, id: &str) -> Option<SessionState> {
+    job_session_state(&JobState::read(jobs_dir, id)?)
+}
+
 /// What the sidebar and `--agent-list` know about one attach thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThreadAttention {
-    /// The `claude attach` target appears in `claude agents --json`.
+    /// The terminal is still running `claude attach <target>` (or an ssh
+    /// wrapper of it) AND, for a local target, the session appears in
+    /// `claude agents --json`. Otherwise the thread is a plain terminal.
     pub attached: bool,
     pub state: SessionState,
 }
@@ -146,12 +194,41 @@ impl TerminalAttention {
         agents_json: Option<&str>,
         cx: &mut Context<Self>,
     ) {
+        self.apply_with_running(
+            targets,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            None,
+            agents_json,
+            cx,
+        );
+    }
+
+    /// [`Self::apply`] plus what the terminals themselves are doing. `remote`:
+    /// thread ids whose saved command is an ssh-wrapped attach (their session
+    /// is not in the local `agents --json`, so only the process counts).
+    /// `running`: thread id to "its terminal's foreground process is still the
+    /// attach"; an id missing from it is unknown (no open terminal) and
+    /// changes nothing. `jobs`: thread id to the state its `state.json` gives;
+    /// it overrides the `agents --json` state, and a thread without one (file
+    /// missing) never counts as waiting (a `blocked` falls back to Other).
+    /// `None` (tests only) trusts `agents --json` as is.
+    pub fn apply_with_running(
+        &mut self,
+        targets: &BTreeMap<String, String>,
+        remote: &BTreeSet<String>,
+        running: &BTreeMap<String, bool>,
+        jobs: Option<&BTreeMap<String, SessionState>>,
+        agents_json: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
         self.in_flight = None;
+        let targets_empty = targets.is_empty() && remote.is_empty();
         let json = agents_json.filter(|json| {
             serde_json::from_str::<serde_json::Value>(json).is_ok_and(|value| value.is_array())
         });
         let next = match json {
-            _ if targets.is_empty() => {
+            _ if targets_empty => {
                 self.failures = 0;
                 BTreeMap::new()
             }
@@ -168,11 +245,22 @@ impl TerminalAttention {
                 for (id, target) in targets {
                     match find_session(json, target) {
                         Some(Some(state)) => {
+                            // The session lives; the thread is only attached
+                            // while its terminal still runs the attach.
+                            let attached = running.get(id).copied().unwrap_or(true);
+                            let state = match jobs {
+                                None => state,
+                                Some(jobs) => match jobs.get(id) {
+                                    Some(job) => *job,
+                                    None if state == SessionState::Blocked => SessionState::Other,
+                                    None => state,
+                                },
+                            };
                             next.insert(
                                 id.clone(),
                                 ThreadAttention {
-                                    attached: true,
-                                    state,
+                                    attached,
+                                    state: if attached { state } else { SessionState::Other },
                                 },
                             );
                         }
@@ -186,6 +274,17 @@ impl TerminalAttention {
                             );
                         }
                         None => {}
+                    }
+                }
+                for id in remote {
+                    if let Some(&attached) = running.get(id) {
+                        next.insert(
+                            id.clone(),
+                            ThreadAttention {
+                                attached,
+                                state: SessionState::Other,
+                            },
+                        );
                     }
                 }
                 next
@@ -203,11 +302,29 @@ pub fn should_poll(targets: &BTreeMap<String, String>) -> bool {
     !targets.is_empty()
 }
 
+/// The attach threads of this app: local targets, ssh-wrapped (remote) thread
+/// ids, and the targets every one of them runs (to match the live process).
+#[derive(Default)]
+pub struct AttachThreads {
+    pub local: BTreeMap<String, String>,
+    pub remote: BTreeSet<String>,
+    /// thread id -> attach target typed into its terminal (local and remote).
+    pub typed: BTreeMap<String, String>,
+}
+
+/// Whether a terminal's foreground argv is the attach its thread typed.
+/// `None` probe (no process / exited child): not running. A probe that
+/// yields no argv is unknown.
+pub fn attach_running(target: &str, argv: Option<&[String]>) -> bool {
+    argv.is_some_and(|argv| attach_target_in_words(&argv.join(" ")).as_deref() == Some(target))
+}
+
 /// Terminal ids (of threads that still exist) whose saved command is
-/// `claude attach <target>`, with that target.
-pub fn attach_targets(cx: &App) -> BTreeMap<String, String> {
+/// `claude attach <target>`, or an ssh wrapper of it.
+pub fn attach_threads(cx: &App) -> AttachThreads {
+    let mut threads = AttachThreads::default();
     let Some(restore) = TerminalRestoreStore::try_global(cx) else {
-        return BTreeMap::new();
+        return threads;
     };
     let existing: HashSet<String> = TerminalThreadMetadataStore::try_global(cx)
         .map(|store| {
@@ -218,41 +335,149 @@ pub fn attach_targets(cx: &App) -> BTreeMap<String, String> {
                 .collect()
         })
         .unwrap_or_default();
-    restore
-        .read(cx)
-        .states()
-        .filter(|(id, _)| existing.contains(*id))
-        .filter_map(|(id, state)| {
-            let target = attach_target(state.init_command.as_deref()?)?;
-            Some((id.clone(), target.to_string()))
+    for (id, state) in restore.read(cx).states() {
+        if !existing.contains(id) {
+            continue;
+        }
+        let Some((target, remote)) = state.init_command.as_deref().and_then(attach_command) else {
+            continue;
+        };
+        threads.typed.insert(id.clone(), target.clone());
+        if remote {
+            threads.remote.insert(id.clone());
+        } else {
+            threads.local.insert(id.clone(), target);
+        }
+    }
+    threads
+}
+
+/// Foreground-process probes of every open terminal thread, over all windows.
+fn collect_probes(cx: &App) -> Vec<(String, ForegroundProbe)> {
+    let workspaces: Vec<_> = workspace::AppState::try_global(cx)
+        .map(|state| {
+            state
+                .workspace_store
+                .read(cx)
+                .workspaces()
+                .cloned()
+                .collect()
         })
+        .unwrap_or_default();
+    workspaces
+        .into_iter()
+        .filter_map(|workspace| {
+            let workspace = workspace.upgrade()?;
+            let panel = workspace.read(cx).panel::<AgentPanel>(cx)?;
+            Some(panel.read(cx).foreground_probes(cx))
+        })
+        .flatten()
         .collect()
 }
 
 /// One poll: no subprocess at all when there is no attach thread, and never
 /// two at once (a caller that finds one running returns and reuses its result).
 pub async fn poll_once(this: &Entity<TerminalAttention>, cx: &mut gpui::AsyncApp) {
-    let targets = cx.update(|cx| attach_targets(cx));
+    let (threads, probes) = cx.update(|cx| {
+        let threads = attach_threads(cx);
+        let probes: Vec<_> = collect_probes(cx)
+            .into_iter()
+            .filter(|(id, _)| threads.typed.contains_key(id))
+            .collect();
+        (threads, probes)
+    });
     let fetch = agents_json_fetcher_with_timeout(POLL_TIMEOUT);
-    poll_targets(this, targets, fetch, cx).await;
+    poll_threads(this, threads, probes, Some(jobs_dir()), fetch, cx).await;
+}
+
+/// `~/.claude/jobs`.
+fn jobs_dir() -> std::path::PathBuf {
+    paths::home_dir().join(".claude").join("jobs")
 }
 
 /// [`poll_once`] with the targets and the fetch injected (the tests count fetches).
+#[cfg(test)]
 async fn poll_targets(
     this: &Entity<TerminalAttention>,
     targets: BTreeMap<String, String>,
     fetch: impl FnOnce() -> Option<String> + Send + 'static,
     cx: &mut gpui::AsyncApp,
 ) {
-    if !should_poll(&targets) {
+    let threads = AttachThreads {
+        typed: targets.clone(),
+        local: targets,
+        ..Default::default()
+    };
+    poll_threads(this, threads, Vec::new(), None, fetch, cx).await;
+}
+
+async fn poll_threads(
+    this: &Entity<TerminalAttention>,
+    threads: AttachThreads,
+    probes: Vec<(String, ForegroundProbe)>,
+    jobs_dir: Option<std::path::PathBuf>,
+    fetch: impl FnOnce() -> Option<String> + Send + 'static,
+    cx: &mut gpui::AsyncApp,
+) {
+    let AttachThreads {
+        local: targets,
+        remote,
+        typed,
+    } = threads;
+    if !should_poll(&targets) && remote.is_empty() {
         cx.update(|cx| this.update(cx, |this, cx| this.apply(&targets, None, cx)));
         return;
     }
     if !cx.update(|cx| this.update(cx, |this, _| this.try_begin_poll())) {
         return;
     }
-    let json = cx.background_executor().spawn(async move { fetch() }).await;
-    cx.update(|cx| this.update(cx, |this, cx| this.apply(&targets, json.as_deref(), cx)));
+    let need_fetch = should_poll(&targets);
+    let local_targets = targets.clone();
+    let (json, running, jobs) = cx
+        .background_executor()
+        .spawn(async move {
+            let json = if need_fetch {
+                fetch()
+            } else {
+                Some("[]".to_string())
+            };
+            let running: BTreeMap<String, bool> = probes
+                .into_iter()
+                .map(|(id, probe)| {
+                    let argv = probe.and_then(|probe| probe());
+                    let alive = typed
+                        .get(&id)
+                        .is_some_and(|target| attach_running(target, argv.as_deref()));
+                    (id, alive)
+                })
+                .collect();
+            let jobs = jobs_dir.map(|dir| {
+                let mut jobs = BTreeMap::new();
+                for (thread, target) in &local_targets {
+                    let id = json
+                        .as_deref()
+                        .and_then(|json| find_session_id(json, target));
+                    if let Some(state) = id.and_then(|id| read_job_state(&dir, &id)) {
+                        jobs.insert(thread.clone(), state);
+                    }
+                }
+                jobs
+            });
+            (json, running, jobs)
+        })
+        .await;
+    cx.update(|cx| {
+        this.update(cx, |this, cx| {
+            this.apply_with_running(
+                &targets,
+                &remote,
+                &running,
+                jobs.as_ref(),
+                json.as_deref(),
+                cx,
+            )
+        })
+    });
 }
 
 /// Starts the 5 s loop (sequential, so one subprocess at a time).
@@ -303,6 +528,87 @@ mod tests {
         // Unparseable output is unknown, not "missing".
         assert_eq!(find_session("not json", "aaaa1111"), None);
         assert_eq!(find_session("{}", "aaaa1111"), None);
+    }
+
+    fn write_job(dir: &std::path::Path, id: &str, state_json: &str) {
+        std::fs::create_dir_all(dir.join(id)).unwrap();
+        std::fs::write(dir.join(id).join("state.json"), state_json).unwrap();
+    }
+
+    /// state.json decides needs-input; temp jobs dir, never the real ~/.claude.
+    #[test]
+    fn job_state_json_decides_needs_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = dir.path();
+        write_job(
+            jobs,
+            "063c1e11",
+            r#"{"state":"blocked","needs":"go on X","needsAsk":{"id":"1","text":"go on X"}}"#,
+        );
+        write_job(
+            jobs,
+            "35354140",
+            r#"{"state":"blocked","needs":null,"tempo":"idle"}"#,
+        );
+        write_job(jobs, "aaaa0001", r#"{"state":"done","tempo":"idle"}"#);
+        write_job(jobs, "aaaa0002", r#"{"state":"working"}"#);
+        write_job(jobs, "aaaa0003", r#"{"state":"blocked","needs":"  "}"#);
+        write_job(jobs, "aaaa0004", "garbage");
+        assert_eq!(
+            read_job_state(jobs, "063c1e11"),
+            Some(SessionState::Blocked)
+        );
+        assert_eq!(read_job_state(jobs, "35354140"), Some(SessionState::Done));
+        assert_eq!(read_job_state(jobs, "aaaa0001"), Some(SessionState::Done));
+        assert_eq!(
+            read_job_state(jobs, "aaaa0002"),
+            Some(SessionState::Working)
+        );
+        assert_eq!(read_job_state(jobs, "aaaa0003"), Some(SessionState::Done));
+        // Missing or unreadable file: unknown (fallback), as is a path escape.
+        assert_eq!(read_job_state(jobs, "aaaa0004"), None);
+        assert_eq!(read_job_state(jobs, "ffffffff"), None);
+        assert_eq!(read_job_state(jobs, "../x"), None);
+    }
+
+    #[test]
+    fn session_id_lookup_for_the_jobs_dir() {
+        assert_eq!(find_session_id(JSON, "w2"), Some("bbbb2222".into()));
+        assert_eq!(
+            find_session_id(JSON, "cccc3333-0000"),
+            Some("cccc3333".into())
+        );
+        assert_eq!(find_session_id(JSON, "gone0000"), None);
+    }
+
+    /// Job state overrides a stale `blocked` from `agents --json`; with no
+    /// state.json a `blocked` is never counted.
+    #[gpui::test]
+    fn job_state_overrides_and_fallback_never_counts(cx: &mut gpui::TestAppContext) {
+        let store = cx.update(|cx| TerminalAttention::init(cx));
+        let jobs: BTreeMap<String, SessionState> =
+            [("t2".to_string(), SessionState::Blocked)].into();
+        store.update(cx, |store, cx| {
+            store.apply_with_running(
+                &targets(),
+                &BTreeSet::new(),
+                &BTreeMap::new(),
+                Some(&jobs),
+                Some(JSON),
+                cx,
+            )
+        });
+        store.read_with(cx, |store, _| {
+            // t1: agents says blocked, no state.json: not counted.
+            assert_eq!(store.pending_count("t1"), 0);
+            assert_eq!(
+                store.thread("t1").map(|t| t.state),
+                Some(SessionState::Other)
+            );
+            // t2: state.json says blocked with needs: counted.
+            assert_eq!(store.pending_count("t2"), 1);
+            assert_eq!(store.total_pending(), 1);
+        });
     }
 
     fn targets() -> BTreeMap<String, String> {
@@ -481,5 +787,111 @@ mod tests {
         // ... and no attach thread means no fetch at all.
         poll_targets(&store, BTreeMap::new(), fetch(&fetches), &mut async_cx).await;
         assert_eq!(fetches.load(Ordering::SeqCst), 1);
+    }
+
+    fn argv(text: &str) -> Vec<String> {
+        text.split(' ').map(str::to_string).collect()
+    }
+
+    #[test]
+    fn attach_running_matches_the_typed_target_only() {
+        let alive = argv("claude attach aaaa1111");
+        assert!(attach_running("aaaa1111", Some(&alive)));
+        // Node-wrapped claude.
+        assert!(attach_running(
+            "aaaa1111",
+            Some(&argv("node /x/claude attach aaaa1111"))
+        ));
+        // ssh wrapper (MBP form): the remote command is one argv element.
+        let ssh = vec![
+            "ssh".to_string(),
+            "-t".to_string(),
+            "Jonathans-MacBook-Pro.local".to_string(),
+            r#"zsh -lc "claude attach aaaa1111""#.to_string(),
+        ];
+        assert!(attach_running("aaaa1111", Some(&ssh)));
+        // Bare shell (detached, or restored as a shell), another target, no process.
+        assert!(!attach_running("aaaa1111", Some(&argv("-zsh"))));
+        assert!(!attach_running(
+            "aaaa1111",
+            Some(&argv("claude attach bbbb2222"))
+        ));
+        assert!(!attach_running("aaaa1111", None));
+    }
+
+    fn running(pairs: &[(&str, bool)]) -> BTreeMap<String, bool> {
+        pairs.iter().map(|(id, v)| (id.to_string(), *v)).collect()
+    }
+
+    /// The session exists but the terminal no longer runs the attach: plain
+    /// terminal look (not attached, no state, no blocked count).
+    #[gpui::test]
+    fn dead_attach_process_with_live_session_is_plain(cx: &mut gpui::TestAppContext) {
+        let store = cx.update(|cx| TerminalAttention::init(cx));
+        let run = running(&[("t1", false), ("t2", true)]);
+        store.update(cx, |store, cx| {
+            store.apply_with_running(&targets(), &BTreeSet::new(), &run, None, Some(JSON), cx)
+        });
+        store.read_with(cx, |store, _| {
+            // t1: blocked session, but its terminal quit the attach.
+            assert_eq!(
+                store.thread("t1"),
+                Some(ThreadAttention {
+                    attached: false,
+                    state: SessionState::Other
+                })
+            );
+            assert_eq!(store.pending_count("t1"), 0);
+            assert_eq!(store.total_pending(), 0);
+            // t2: still attached.
+            assert_eq!(
+                store.thread("t2"),
+                Some(ThreadAttention {
+                    attached: true,
+                    state: SessionState::Working
+                })
+            );
+        });
+        // The attach comes back (re-attached): attached again with the state.
+        let run = running(&[("t1", true), ("t2", true)]);
+        store.update(cx, |store, cx| {
+            store.apply_with_running(&targets(), &BTreeSet::new(), &run, None, Some(JSON), cx)
+        });
+        store.read_with(cx, |store, _| assert_eq!(store.total_pending(), 1));
+        // Unknown terminal (not open): the session lookup alone decides.
+        store.update(cx, |store, cx| {
+            store.apply_with_running(
+                &targets(),
+                &BTreeSet::new(),
+                &BTreeMap::new(),
+                None,
+                Some(JSON),
+                cx,
+            )
+        });
+        store.read_with(cx, |store, _| assert_eq!(store.total_pending(), 1));
+    }
+
+    /// ssh-wrapped attach: only the terminal process counts (the session is on
+    /// another machine and not in the local `agents --json`).
+    #[gpui::test]
+    fn ssh_wrapped_attach_follows_the_process(cx: &mut gpui::TestAppContext) {
+        let store = cx.update(|cx| TerminalAttention::init(cx));
+        let remote: BTreeSet<String> = ["r1".to_string(), "r2".to_string()].into();
+        let run = running(&[("r1", true), ("r2", false)]);
+        store.update(cx, |store, cx| {
+            store.apply_with_running(&BTreeMap::new(), &remote, &run, None, Some("[]"), cx)
+        });
+        store.read_with(cx, |store, _| {
+            assert_eq!(
+                store.thread("r1"),
+                Some(ThreadAttention {
+                    attached: true,
+                    state: SessionState::Other
+                })
+            );
+            assert_eq!(store.thread("r2").map(|t| t.attached), Some(false));
+            assert!(store.thread("r3").is_none());
+        });
     }
 }

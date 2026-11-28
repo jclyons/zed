@@ -19,6 +19,37 @@ pub fn attach_target(command: &str) -> Option<&str> {
     (words.next().is_none()).then_some(target.trim_matches(|c| c == '"' || c == '\''))
 }
 
+/// CPZed: the `claude attach <target>` inside a free-form command line or a
+/// process argv (joined by spaces): `node /x/claude attach id`, or an ssh
+/// wrapper whose remote command is `zsh -lc "claude attach id"`. Quotes around
+/// words are ignored.
+pub fn attach_target_in_words(text: &str) -> Option<String> {
+    let words: Vec<&str> = text
+        .split_whitespace()
+        .map(|word| word.trim_matches(|c| c == '"' || c == '\''))
+        .collect();
+    words.windows(3).find_map(|window| {
+        let program = window[0].rsplit('/').next().unwrap_or(window[0]);
+        (matches!(program, "claude" | "claude.js" | "claude.exe") && window[1] == "attach")
+            .then(|| window[2].to_string())
+            .filter(|target| !target.is_empty())
+    })
+}
+
+/// CPZed: the attach target of a saved init command and whether it runs on
+/// another machine. `claude attach <t>` is local; `ssh ... claude attach <t>`
+/// is remote (its session is not in the local `claude agents --json`).
+pub fn attach_command(command: &str) -> Option<(String, bool)> {
+    if let Some(target) = attach_target(command) {
+        return Some((target.to_string(), false));
+    }
+    let program = command.split_whitespace().next()?;
+    (program.rsplit('/').next() == Some("ssh"))
+        .then(|| attach_target_in_words(command))
+        .flatten()
+        .map(|target| (target, true))
+}
+
 /// Whether `target` names a live session in the output of
 /// `claude agents --json`: an exact (case-insensitive) match on `id`,
 /// `sessionId` or `name`, or, for a target of 6+ characters, an id prefix.
@@ -173,6 +204,29 @@ mod tests {
         assert_eq!(attach_target("claude --resume x"), None);
         assert_eq!(attach_target("ls attach 1"), None);
         assert_eq!(attach_target("claude attach"), None);
+    }
+
+    #[test]
+    fn attach_commands_local_and_ssh_wrapped() {
+        let ssh = r#"ssh -t Jonathans-MacBook-Pro.local 'zsh -lc "claude attach abc123"'"#;
+        assert_eq!(
+            attach_command("claude attach abc123"),
+            Some(("abc123".into(), false))
+        );
+        assert_eq!(attach_command(ssh), Some(("abc123".into(), true)));
+        assert_eq!(attach_command("ssh host ls"), None);
+        assert_eq!(attach_command("zsh"), None);
+        // Process argvs: a node-wrapped claude, and the ssh process argv.
+        assert_eq!(
+            attach_target_in_words("node /opt/x/claude attach abc123"),
+            Some("abc123".into())
+        );
+        assert_eq!(
+            attach_target_in_words(r#"ssh -t host zsh -lc "claude attach abc123""#),
+            Some("abc123".into())
+        );
+        assert_eq!(attach_target_in_words("-zsh"), None);
+        assert_eq!(attach_target_in_words("claude --resume abc123"), None);
     }
 
     #[test]

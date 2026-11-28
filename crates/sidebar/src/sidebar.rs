@@ -6904,7 +6904,8 @@ impl Sidebar {
                 badges: &badges,
                 pending,
                 child_count,
-                glyph: icon_char,
+                // The agent glyph only while the terminal still runs the attach.
+                glyph: icon_char.filter(|_| attention.is_none_or(|attention| attention.attached)),
                 state: attention.map(|attention| attention.state),
             },
             cx,

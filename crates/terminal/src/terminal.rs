@@ -2964,6 +2964,25 @@ impl Terminal {
         }
     }
 
+    /// CPZed: a probe that reads the terminal's CURRENT foreground process argv
+    /// (a fresh process-table read, run it on a background thread). `None` for a
+    /// display-only terminal or one whose child has exited; the probe's own
+    /// `None` means no foreground process could be read.
+    pub fn foreground_argv_probe(
+        &self,
+    ) -> Option<Box<dyn FnOnce() -> Option<Vec<String>> + Send + 'static>> {
+        if self.child_exited.is_some() {
+            return None;
+        }
+        match &self.terminal_type {
+            TerminalType::Pty { info, .. } => {
+                let info = info.clone();
+                Some(Box::new(move || info.load().map(|process| process.argv)))
+            }
+            TerminalType::DisplayOnly => None,
+        }
+    }
+
     /// Normalizes the command name of the foreground process, if one is known.
     pub fn foreground_process_command_name(&self) -> Option<String> {
         match &self.terminal_type {

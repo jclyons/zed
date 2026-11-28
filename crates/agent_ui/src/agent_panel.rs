@@ -1073,6 +1073,9 @@ pub struct CreateThreadOptions {
     pub work_dirs: Option<PathList>,
 }
 
+/// CPZed: see [`AgentPanel::foreground_probes`].
+pub type ForegroundProbe = Option<Box<dyn FnOnce() -> Option<Vec<String>> + Send + 'static>>;
+
 pub(crate) struct AgentThread {
     conversation_view: Entity<ConversationView>,
 }
@@ -3797,6 +3800,23 @@ impl AgentPanel {
             BaseView::Terminal { terminal_id } => Some(*terminal_id),
             _ => None,
         }
+    }
+
+    /// CPZed: per terminal thread, a probe of its live foreground process argv
+    /// (see `terminal_attention`). `None` probe: the terminal has no process.
+    pub fn foreground_probes(&self, cx: &App) -> Vec<(String, ForegroundProbe)> {
+        self.terminals
+            .iter()
+            .map(|(id, terminal)| {
+                let probe = terminal
+                    .view
+                    .read(cx)
+                    .terminal()
+                    .read(cx)
+                    .foreground_argv_probe();
+                (id.to_key_string(), probe)
+            })
+            .collect()
     }
 
     pub fn has_terminal(&self, terminal_id: TerminalId) -> bool {

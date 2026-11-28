@@ -15,6 +15,7 @@ mod entry_view_state;
 mod external_source_prompt;
 mod inline_assistant;
 mod inline_prompt_editor;
+pub mod job_state;
 mod mention_set;
 mod message_editor;
 mod mode_selector;
