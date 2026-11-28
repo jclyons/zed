@@ -894,4 +894,78 @@ mod tests {
             assert!(store.thread("r3").is_none());
         });
     }
+
+    /// The glue: probes (fake argv closures), a temp jobs dir and a canned
+    /// `agents --json` flow through `poll_threads` into the store. Temp dir
+    /// only; no process, shell or real home is touched.
+    #[gpui::test]
+    async fn poll_threads_combines_probes_job_state_and_remote(cx: &mut gpui::TestAppContext) {
+        let store = cx.update(|cx| TerminalAttention::init(cx));
+        let dir = tempfile::tempdir().unwrap();
+        write_job(
+            dir.path(),
+            "aaaa1111",
+            r#"{"state":"blocked","needs":"go"}"#,
+        );
+        write_job(
+            dir.path(),
+            "bbbb2222",
+            r#"{"state":"blocked","needs":"go"}"#,
+        );
+        let probe = |argv: Option<&str>| -> ForegroundProbe {
+            let argv = argv.map(|a| a.split(' ').map(str::to_string).collect::<Vec<_>>());
+            Some(Box::new(move || argv))
+        };
+        let threads = AttachThreads {
+            // t1 still attached, t2 detached to a bare shell, t3 has no terminal,
+            // r1 is an ssh-wrapped attach that is running, r2 has no process.
+            local: [("t1", "aaaa1111"), ("t2", "bbbb2222"), ("t3", "cccc3333")]
+                .into_iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect(),
+            remote: ["r1".to_string(), "r2".to_string()].into(),
+            typed: [
+                ("t1", "aaaa1111"),
+                ("t2", "bbbb2222"),
+                ("t3", "cccc3333"),
+                ("r1", "rrrr0001"),
+                ("r2", "rrrr0002"),
+            ]
+            .into_iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect(),
+        };
+        let probes = vec![
+            ("t1".to_string(), probe(Some("claude attach aaaa1111"))),
+            ("t2".to_string(), probe(Some("-zsh"))),
+            (
+                "r1".to_string(),
+                probe(Some("ssh -t host zsh -lc claude attach rrrr0001")),
+            ),
+            ("r2".to_string(), None),
+        ];
+        let mut async_cx = cx.to_async();
+        poll_threads(
+            &store,
+            threads,
+            probes,
+            Some(dir.path().to_path_buf()),
+            || Some(JSON.to_string()),
+            &mut async_cx,
+        )
+        .await;
+        store.read_with(cx, |store, _| {
+            let t1 = store.thread("t1").unwrap();
+            assert!(t1.attached);
+            assert_eq!(t1.state, SessionState::Blocked);
+            let t2 = store.thread("t2").unwrap();
+            assert!(!t2.attached, "bare shell is plain");
+            assert_eq!(t2.state, SessionState::Other);
+            // t3: live session, no open terminal (unknown): session lookup decides.
+            assert_eq!(store.thread("t3").map(|t| t.attached), Some(true));
+            assert_eq!(store.thread("r1").map(|t| t.attached), Some(true));
+            assert_eq!(store.thread("r2").map(|t| t.attached), Some(false));
+            assert_eq!(store.total_pending(), 1);
+        });
+    }
 }

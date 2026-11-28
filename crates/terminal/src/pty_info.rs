@@ -174,11 +174,14 @@ impl PtyProcessInfo {
         false
     }
 
-    pub(crate) fn load(&self) -> Option<ProcessInfo> {
+    /// Reads the foreground process WITHOUT touching `current`, so an observer
+    /// (CPZed's attach poll) cannot suppress the title/cwd change events that
+    /// compare against `current`.
+    pub(crate) fn peek(&self) -> Option<ProcessInfo> {
         let process = self.refresh()?;
         let cwd = process.cwd().map_or(PathBuf::new(), |p| p.to_owned());
 
-        let info = ProcessInfo {
+        Some(ProcessInfo {
             name: process.name().to_str()?.to_owned(),
             cwd,
             argv: process
@@ -186,7 +189,11 @@ impl PtyProcessInfo {
                 .iter()
                 .filter_map(|s| s.to_str().map(ToOwned::to_owned))
                 .collect(),
-        };
+        })
+    }
+
+    fn load(&self) -> Option<ProcessInfo> {
+        let info = self.peek()?;
         *self.current.write() = Some(info.clone());
         Some(info)
     }
