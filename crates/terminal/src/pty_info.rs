@@ -174,11 +174,14 @@ impl PtyProcessInfo {
         false
     }
 
-    fn load(&self) -> Option<ProcessInfo> {
+    /// Reads the foreground process WITHOUT touching `current`, so an observer
+    /// (CPZed's attach poll) cannot suppress the title/cwd change events that
+    /// compare against `current`.
+    pub(crate) fn peek(&self) -> Option<ProcessInfo> {
         let process = self.refresh()?;
         let cwd = process.cwd().map_or(PathBuf::new(), |p| p.to_owned());
 
-        let info = ProcessInfo {
+        Some(ProcessInfo {
             name: process.name().to_str()?.to_owned(),
             cwd,
             argv: process
@@ -186,7 +189,11 @@ impl PtyProcessInfo {
                 .iter()
                 .filter_map(|s| s.to_str().map(ToOwned::to_owned))
                 .collect(),
-        };
+        })
+    }
+
+    fn load(&self) -> Option<ProcessInfo> {
+        let info = self.peek()?;
         *self.current.write() = Some(info.clone());
         Some(info)
     }
@@ -288,5 +295,49 @@ mod tests {
             churned_len <= 2,
             "foreground process churn retained {churned_len} process entries"
         );
+    }
+
+    /// `peek` (the CPZed attach probe) must read the foreground process
+    /// without touching the cached `current`, which the title/cwd change
+    /// events compare against; `load` still records it.
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the test needs a real short-lived child process"
+    )]
+    fn peek_reads_without_updating_current() {
+        let mut info = PtyProcessInfo::new(ProcessIdGetter::new(-1, std::process::id()));
+        assert!(info.current.read().is_none());
+        let peeked = info.peek().expect("own process is readable");
+        assert!(
+            info.current.read().is_none(),
+            "peek must not populate the cached process info"
+        );
+        info.load_for_test().expect("load works");
+        let cached = info.current.read().clone().expect("load records current");
+        assert_eq!(cached.argv, peeked.argv);
+
+        // The foreground process changes: peek reports the new one, but the
+        // cached info (what a change event compares against) stays put.
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("failed to spawn child process");
+        info.pid_getter = ProcessIdGetter::new(-1, child.id());
+        let peeked_child = info.peek().expect("child is readable");
+        assert_ne!(peeked_child.argv, cached.argv);
+        assert_eq!(
+            info.current.read().as_ref().map(|p| p.argv.clone()),
+            Some(cached.argv),
+            "peek of a changed process must leave current untouched"
+        );
+        // `load` still sees and records the change.
+        assert_eq!(info.load_for_test().unwrap().argv, peeked_child.argv);
+        assert_eq!(
+            info.current.read().as_ref().map(|p| p.argv.clone()),
+            Some(peeked_child.argv)
+        );
+        child.kill().expect("failed to kill child process");
+        child.wait().expect("failed to wait for child process");
     }
 }

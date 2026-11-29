@@ -8,7 +8,7 @@ use action_log::DiffStats;
 use agent::{ThreadStore, ZED_AGENT_ID};
 use agent_client_protocol::v2::schema as acp;
 use agent_settings::{AgentSettings, THREADS_LIST_MAX_WIDTH, THREADS_LIST_MIN_WIDTH};
-use agent_ui::terminal_attention::TerminalAttention;
+use agent_ui::terminal_attention::{TerminalAttention, ThreadAttention};
 use agent_ui::terminal_restore_store::TerminalRestoreStore;
 use agent_ui::terminal_thread_metadata_store::{
     TerminalThreadMetadata, TerminalThreadMetadataStore, terminal_title_prefix,
@@ -260,6 +260,15 @@ fn split_leading_icon_char(
         trimmed_title.to_string().into(),
         adjusted_positions,
     ))
+}
+
+/// The agent glyph is shown only while the terminal still runs the attach;
+/// a thread with no attention info keeps it (nothing says it detached).
+fn attached_glyph(
+    glyph: Option<SharedString>,
+    attention: Option<ThreadAttention>,
+) -> Option<SharedString> {
+    glyph.filter(|_| attention.is_none_or(|attention| attention.attached))
 }
 
 /// Picks a single glyph to render as the icon from a detected title prefix.
@@ -6904,7 +6913,8 @@ impl Sidebar {
                 badges: &badges,
                 pending,
                 child_count,
-                glyph: icon_char,
+                // The agent glyph only while the terminal still runs the attach.
+                glyph: attached_glyph(icon_char, attention),
                 state: attention.map(|attention| attention.state),
             },
             cx,
@@ -8746,4 +8756,25 @@ fn dump_single_workspace(workspace: &Workspace, output: &mut String, cx: &gpui::
     }
 
     writeln!(output).ok();
+}
+
+#[cfg(test)]
+mod attached_glyph_tests {
+    use super::*;
+    use agent_ui::terminal_attention::SessionState;
+
+    #[test]
+    fn glyph_hidden_when_not_attached() {
+        let glyph = || Some(SharedString::from("✳"));
+        let at = |attached| {
+            Some(ThreadAttention {
+                attached,
+                state: SessionState::Done,
+            })
+        };
+        assert_eq!(attached_glyph(glyph(), at(true)), glyph());
+        assert_eq!(attached_glyph(glyph(), at(false)), None);
+        assert_eq!(attached_glyph(glyph(), None), glyph());
+        assert_eq!(attached_glyph(None, at(true)), None);
+    }
 }
