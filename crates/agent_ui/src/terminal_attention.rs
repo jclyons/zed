@@ -313,10 +313,19 @@ pub struct AttachThreads {
 }
 
 /// Whether a terminal's foreground argv is the attach its thread typed.
-/// `None` probe (no process / exited child): not running. A probe that
-/// yields no argv is unknown.
-pub fn attach_running(target: &str, argv: Option<&[String]>) -> bool {
-    argv.is_some_and(|argv| attach_target_in_words(&argv.join(" ")).as_deref() == Some(target))
+pub fn attach_running(target: &str, argv: &[String]) -> bool {
+    attach_target_in_words(&argv.join(" ")).as_deref() == Some(target)
+}
+
+/// Whether the thread's terminal still runs its attach. `None` probe (no
+/// process, exited child): not running. A probe that could not read any argv
+/// (a transient process-table failure) is unknown: `None`, so the thread keeps
+/// its last look instead of flickering to plain for one poll.
+pub fn probe_running(target: &str, probe: ForegroundProbe) -> Option<bool> {
+    match probe {
+        None => Some(false),
+        Some(probe) => probe().map(|argv| attach_running(target, &argv)),
+    }
 }
 
 /// Terminal ids (of threads that still exist) whose saved command is
@@ -443,12 +452,9 @@ async fn poll_threads(
             };
             let running: BTreeMap<String, bool> = probes
                 .into_iter()
-                .map(|(id, probe)| {
-                    let argv = probe.and_then(|probe| probe());
-                    let alive = typed
-                        .get(&id)
-                        .is_some_and(|target| attach_running(target, argv.as_deref()));
-                    (id, alive)
+                .filter_map(|(id, probe)| {
+                    let target = typed.get(&id)?;
+                    Some((id, probe_running(target, probe)?))
                 })
                 .collect();
             let jobs = jobs_dir.map(|dir| {
@@ -554,6 +560,7 @@ mod tests {
         write_job(jobs, "aaaa0002", r#"{"state":"working"}"#);
         write_job(jobs, "aaaa0003", r#"{"state":"blocked","needs":"  "}"#);
         write_job(jobs, "aaaa0004", "garbage");
+        write_job(jobs, "aaaa0005", r#"{"state":"idle"}"#);
         assert_eq!(
             read_job_state(jobs, "063c1e11"),
             Some(SessionState::Blocked)
@@ -565,6 +572,8 @@ mod tests {
             Some(SessionState::Working)
         );
         assert_eq!(read_job_state(jobs, "aaaa0003"), Some(SessionState::Done));
+        // `idle` is not waiting: shown as done.
+        assert_eq!(read_job_state(jobs, "aaaa0005"), Some(SessionState::Done));
         // Missing or unreadable file: unknown (fallback), as is a path escape.
         assert_eq!(read_job_state(jobs, "aaaa0004"), None);
         assert_eq!(read_job_state(jobs, "ffffffff"), None);
@@ -795,12 +804,11 @@ mod tests {
 
     #[test]
     fn attach_running_matches_the_typed_target_only() {
-        let alive = argv("claude attach aaaa1111");
-        assert!(attach_running("aaaa1111", Some(&alive)));
+        assert!(attach_running("aaaa1111", &argv("claude attach aaaa1111")));
         // Node-wrapped claude.
         assert!(attach_running(
             "aaaa1111",
-            Some(&argv("node /x/claude attach aaaa1111"))
+            &argv("node /x/claude attach aaaa1111")
         ));
         // ssh wrapper (MBP form): the remote command is one argv element.
         let ssh = vec![
@@ -809,14 +817,29 @@ mod tests {
             "Jonathans-MacBook-Pro.local".to_string(),
             r#"zsh -lc "claude attach aaaa1111""#.to_string(),
         ];
-        assert!(attach_running("aaaa1111", Some(&ssh)));
-        // Bare shell (detached, or restored as a shell), another target, no process.
-        assert!(!attach_running("aaaa1111", Some(&argv("-zsh"))));
-        assert!(!attach_running(
-            "aaaa1111",
-            Some(&argv("claude attach bbbb2222"))
-        ));
-        assert!(!attach_running("aaaa1111", None));
+        assert!(attach_running("aaaa1111", &ssh));
+        // Bare shell (detached, or restored as a shell) and another target.
+        assert!(!attach_running("aaaa1111", &argv("-zsh")));
+        assert!(!attach_running("aaaa1111", &argv("claude attach bbbb2222")));
+    }
+
+    #[test]
+    fn probe_running_distinguishes_gone_from_unreadable() {
+        // No process / exited child: not running.
+        assert_eq!(probe_running("aaaa1111", None), Some(false));
+        // Process readable.
+        let alive = argv("claude attach aaaa1111");
+        assert_eq!(
+            probe_running("aaaa1111", Some(Box::new(move || Some(alive)))),
+            Some(true)
+        );
+        let shell = argv("-zsh");
+        assert_eq!(
+            probe_running("aaaa1111", Some(Box::new(move || Some(shell)))),
+            Some(false)
+        );
+        // Transient read failure: unknown, not "detached".
+        assert_eq!(probe_running("aaaa1111", Some(Box::new(|| None))), None);
     }
 
     fn running(pairs: &[(&str, bool)]) -> BTreeMap<String, bool> {
@@ -919,15 +942,21 @@ mod tests {
         let threads = AttachThreads {
             // t1 still attached, t2 detached to a bare shell, t3 has no terminal,
             // r1 is an ssh-wrapped attach that is running, r2 has no process.
-            local: [("t1", "aaaa1111"), ("t2", "bbbb2222"), ("t3", "cccc3333")]
-                .into_iter()
-                .map(|(a, b)| (a.to_string(), b.to_string()))
-                .collect(),
+            local: [
+                ("t1", "aaaa1111"),
+                ("t2", "bbbb2222"),
+                ("t3", "cccc3333"),
+                ("t4", "dddd4444"),
+            ]
+            .into_iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect(),
             remote: ["r1".to_string(), "r2".to_string()].into(),
             typed: [
                 ("t1", "aaaa1111"),
                 ("t2", "bbbb2222"),
                 ("t3", "cccc3333"),
+                ("t4", "dddd4444"),
                 ("r1", "rrrr0001"),
                 ("r2", "rrrr0002"),
             ]
@@ -938,6 +967,8 @@ mod tests {
         let probes = vec![
             ("t1".to_string(), probe(Some("claude attach aaaa1111"))),
             ("t2".to_string(), probe(Some("-zsh"))),
+            // t4: the process table read failed this poll: unknown, keeps the look.
+            ("t4".to_string(), probe(None)),
             (
                 "r1".to_string(),
                 probe(Some("ssh -t host zsh -lc claude attach rrrr0001")),
@@ -963,6 +994,7 @@ mod tests {
             assert_eq!(t2.state, SessionState::Other);
             // t3: live session, no open terminal (unknown): session lookup decides.
             assert_eq!(store.thread("t3").map(|t| t.attached), Some(true));
+            assert_eq!(store.thread("t4").map(|t| t.attached), Some(true));
             assert_eq!(store.thread("r1").map(|t| t.attached), Some(true));
             assert_eq!(store.thread("r2").map(|t| t.attached), Some(false));
             assert_eq!(store.total_pending(), 1);

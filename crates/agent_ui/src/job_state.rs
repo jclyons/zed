@@ -71,4 +71,29 @@ mod tests {
         assert!(JobState::parse("garbage").is_none());
         assert!(!JobState::parse(r#"{"needs":" "}"#).unwrap().has_needs());
     }
+
+    /// An id that would leave the jobs dir is refused even when the file it
+    /// points at exists. Temp dir only.
+    #[test]
+    fn read_refuses_ids_that_escape_the_jobs_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let jobs = root.path().join("jobs");
+        std::fs::create_dir_all(jobs.join("aaaa0001")).unwrap();
+        std::fs::write(
+            jobs.join("aaaa0001").join("state.json"),
+            r#"{"state":"done"}"#,
+        )
+        .unwrap();
+        // Outside the jobs dir: <root>/x/state.json.
+        std::fs::create_dir_all(root.path().join("x")).unwrap();
+        std::fs::write(
+            root.path().join("x").join("state.json"),
+            r#"{"state":"done"}"#,
+        )
+        .unwrap();
+        assert!(JobState::read(&jobs, "aaaa0001").is_some());
+        assert!(JobState::read(&jobs, "../x").is_none());
+        assert!(JobState::read(&jobs, "a/b").is_none());
+        assert!(JobState::read(&jobs, "").is_none());
+    }
 }
