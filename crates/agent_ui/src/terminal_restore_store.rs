@@ -74,6 +74,14 @@ impl TerminalRestoreStore {
         store
     }
 
+    /// [`Self::init`] over a given (test) db.
+    #[cfg(test)]
+    pub(crate) fn init_with_db(db: KeyValueStore, cx: &mut App) -> Entity<Self> {
+        let store = cx.new(|cx| Self::new(db, cx));
+        cx.set_global(GlobalTerminalRestoreStore(store.clone()));
+        store
+    }
+
     pub fn try_global(cx: &App) -> Option<Entity<Self>> {
         cx.try_global::<GlobalTerminalRestoreStore>()
             .map(|global| global.0.clone())

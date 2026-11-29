@@ -35,7 +35,15 @@ impl JobState {
     }
 
     /// The value following `flag` in `respawnFlags` (e.g. `--model`).
+    /// Also reads the `--flag=value` form.
     pub fn respawn_flag_value(&self, flag: &str) -> Option<&str> {
+        if let Some(value) = self
+            .respawn_flags
+            .iter()
+            .find_map(|f| f.strip_prefix(flag)?.strip_prefix('='))
+        {
+            return Some(value);
+        }
         let index = self.respawn_flags.iter().position(|f| f == flag)?;
         self.respawn_flags.get(index + 1).map(String::as_str)
     }
@@ -68,6 +76,9 @@ mod tests {
         assert_eq!(job.template.as_deref(), Some("bg"));
         assert_eq!(job.respawn_flag_value("--model"), Some("sonnet"));
         assert_eq!(job.respawn_flag_value("--remote-control"), None);
+        let eq =
+            JobState::parse(r#"{"respawnFlags":["--model=opus","--remote-control=x"]}"#).unwrap();
+        assert_eq!(eq.respawn_flag_value("--model"), Some("opus"));
         assert!(JobState::parse("garbage").is_none());
         assert!(!JobState::parse(r#"{"needs":" "}"#).unwrap().has_needs());
     }

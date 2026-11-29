@@ -374,27 +374,73 @@ impl TerminalAttention {
     }
 }
 
-/// CPZed: the chips of a terminal thread: derived ones first, then the
-/// explicitly set (`--badge` / `--agent-set-badges`) ones that are not already
-/// shown, at most [`MAX_BADGES`].
+/// CPZed: the chips of a terminal thread, see [`compose_badges`].
 pub fn thread_badges(terminal_id: &str, cx: &App) -> Vec<String> {
-    let derived = TerminalAttention::try_global(cx)
+    let attention = TerminalAttention::try_global(cx);
+    let derived = attention
+        .as_ref()
         .map(|attention| attention.read(cx).derived_badges(terminal_id))
         .unwrap_or_default();
+    let attached = attention
+        .and_then(|attention| attention.read(cx).thread(terminal_id))
+        .map(|thread| thread.attached);
     let manual = TerminalRestoreStore::try_global(cx)
         .map(|store| store.read(cx).badges(terminal_id))
         .unwrap_or_default();
-    merge_badges(derived, manual)
+    compose_badges(derived, manual, attached)
 }
 
-pub fn merge_badges(mut derived: Vec<String>, manual: Vec<String>) -> Vec<String> {
+#[derive(PartialEq)]
+enum ChipKind {
+    Model,
+    Mode,
+    Rc,
+}
+
+/// The agent-chip kind of a stored chip (`None`: a free-form label).
+fn manual_kind(badge: &str) -> Option<ChipKind> {
+    match badge {
+        "bg" | "fg" => Some(ChipKind::Mode),
+        "rc" => Some(ChipKind::Rc),
+        _ => ["opus", "sonnet", "haiku", "fable"]
+            .iter()
+            .any(|family| badge.contains(family))
+            .then_some(ChipKind::Model),
+    }
+}
+
+/// Derived chips first, then the stored (manual) ones, at most [`MAX_BADGES`].
+/// A stored chip of the same kind as a derived one (model, bg/fg, rc) is
+/// dropped: the derived value wins. `attached`: `Some(false)` is a detached
+/// thread, which shows no agent chips at all, stored ones included (free-form
+/// labels stay); `None` is unknown (no poll yet) and changes nothing.
+pub fn compose_badges(
+    derived: Vec<String>,
+    manual: Vec<String>,
+    attached: Option<bool>,
+) -> Vec<String> {
+    let detached = attached == Some(false);
+    let mut out = if detached { Vec::new() } else { derived };
+    let kinds: Vec<ChipKind> = out
+        .iter()
+        .map(|badge| match badge.as_str() {
+            "bg" | "fg" => ChipKind::Mode,
+            "rc" => ChipKind::Rc,
+            _ => ChipKind::Model,
+        })
+        .collect();
     for badge in manual {
-        if !derived.contains(&badge) {
-            derived.push(badge);
+        let kind = manual_kind(&badge);
+        let skip = out.contains(&badge)
+            || kind
+                .as_ref()
+                .is_some_and(|kind| detached || kinds.contains(kind));
+        if !skip {
+            out.push(badge);
         }
     }
-    derived.truncate(MAX_BADGES);
-    derived
+    out.truncate(MAX_BADGES);
+    out
 }
 
 /// `false` when there is no `claude attach` thread: then no subprocess at all.
@@ -1130,14 +1176,21 @@ mod tests {
         write_job(jobs, "aaaa0003", r#"{"template":"bg","respawnFlags":[]}"#);
         write_job(
             jobs,
+            "aaaa0005",
+            r#"{"respawnFlags":["--model=opus","--remote-control=x"]}"#,
+        );
+        write_job(
+            jobs,
             "aaaa0004",
             r#"{"respawnFlags":["--model","Mystery_Model-9-long-name"]}"#,
         );
         let derive = |id| derive_badges(&JobState::read(jobs, id).unwrap());
         assert_eq!(derive("aaaa0001"), badges_of(&["opus", "bg", "rc"]));
-        assert_eq!(derive("aaaa0002"), badges_of(&["sonnet", "fg"]));
+        // No template: neither bg nor fg.
+        assert_eq!(derive("aaaa0002"), badges_of(&["sonnet"]));
+        assert_eq!(derive("aaaa0005"), badges_of(&["opus", "rc"]));
         assert_eq!(derive("aaaa0003"), badges_of(&["bg"]));
-        assert_eq!(derive("aaaa0004"), badges_of(&["mysterymodel", "fg"]));
+        assert_eq!(derive("aaaa0004"), badges_of(&["mysterymodel"]));
     }
 
     /// Derived badges follow a model change, survive an unreadable poll, and
@@ -1179,19 +1232,78 @@ mod tests {
     }
 
     #[test]
-    fn manual_badges_follow_derived_without_duplicates_up_to_four() {
+    fn manual_badges_follow_derived_with_same_kind_dropped() {
+        // Restarted on sonnet: the stored opus chip does not linger.
         assert_eq!(
-            merge_badges(badges_of(&["opus", "bg"]), badges_of(&["bg", "mine", "x"])),
-            badges_of(&["opus", "bg", "mine", "x"])
+            compose_badges(
+                badges_of(&["sonnet", "bg", "rc"]),
+                badges_of(&["bg", "opus", "mine"]),
+                Some(true)
+            ),
+            badges_of(&["sonnet", "bg", "rc", "mine"])
         );
+        // No derived value for a kind: the stored chip stays.
         assert_eq!(
-            merge_badges(badges_of(&["opus", "bg", "rc"]), badges_of(&["a", "b"])),
-            badges_of(&["opus", "bg", "rc", "a"])
+            compose_badges(
+                badges_of(&["opus"]),
+                badges_of(&["fg", "rc", "a", "b"]),
+                Some(true)
+            ),
+            badges_of(&["opus", "fg", "rc", "a"])
         );
-        // Unattached: derived is empty, manual chips remain.
+        // Detached: no agent chips, stored ones included; labels stay.
         assert_eq!(
-            merge_badges(Vec::new(), badges_of(&["a"])),
-            badges_of(&["a"])
+            compose_badges(
+                badges_of(&["opus", "bg"]),
+                badges_of(&["bg", "sonnet", "rc", "mine"]),
+                Some(false)
+            ),
+            badges_of(&["mine"])
+        );
+        // Unknown (no poll yet): stored chips untouched.
+        assert_eq!(
+            compose_badges(Vec::new(), badges_of(&["bg", "opus"]), None),
+            badges_of(&["bg", "opus"])
+        );
+    }
+
+    /// `thread_badges` over the real stores (in-memory test db).
+    #[gpui::test]
+    async fn thread_badges_merge_stored_and_derived(cx: &mut gpui::TestAppContext) {
+        let db = db::kvp::KeyValueStore::open_test_db("autobadge_thread_badges").await;
+        let (restore, attention) = cx.update(|cx| {
+            let restore = TerminalRestoreStore::init_with_db(db, cx);
+            (restore, TerminalAttention::init(cx))
+        });
+        restore.update(cx, |store, cx| {
+            store.set_badges("t1", badges_of(&["bg", "opus", "mine"]), cx)
+        });
+        let derived: BTreeMap<String, Vec<String>> =
+            [("t1".to_string(), badges_of(&["sonnet", "bg", "rc"]))].into();
+        let apply = |cx: &mut gpui::TestAppContext, running: bool| {
+            let running: BTreeMap<String, bool> = [("t1".to_string(), running)].into();
+            let derived = derived.clone();
+            attention.update(cx, |store, cx| {
+                store.apply_with_running(
+                    &targets(),
+                    &BTreeSet::new(),
+                    &running,
+                    None,
+                    Some(JSON),
+                    cx,
+                );
+                store.apply_derived(derived, cx);
+            });
+        };
+        apply(cx, true);
+        assert_eq!(
+            cx.update(|cx| thread_badges("t1", cx)),
+            badges_of(&["sonnet", "bg", "rc", "mine"])
+        );
+        apply(cx, false);
+        assert_eq!(
+            cx.update(|cx| thread_badges("t1", cx)),
+            badges_of(&["mine"])
         );
     }
 }
