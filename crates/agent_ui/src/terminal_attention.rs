@@ -117,6 +117,52 @@ pub fn read_job_state(jobs_dir: &std::path::Path, id: &str) -> Option<SessionSta
     job_session_state(&JobState::read(jobs_dir, id)?)
 }
 
+/// Most chips a thread shows (same cap as `cli::MAX_BADGES`).
+const MAX_BADGES: usize = 4;
+
+/// CPZed: the badges a session's `state.json` implies, in the order model,
+/// `bg`|`fg`, `rc`. Computed on every poll, never stored: a session restarted
+/// on another model changes its chip by itself.
+pub fn derive_badges(job: &JobState) -> Vec<String> {
+    let mut badges = Vec::new();
+    if let Some(model) = job.respawn_flag_value("--model").and_then(model_badge) {
+        badges.push(model);
+    }
+    badges.push(
+        if job.template.as_deref() == Some("bg") {
+            "bg"
+        } else {
+            "fg"
+        }
+        .to_string(),
+    );
+    if job
+        .respawn_flags
+        .iter()
+        .any(|flag| flag == "--remote-control")
+    {
+        badges.push("rc".to_string());
+    }
+    badges
+}
+
+/// A `--model` value as a chip: the model family when it names one
+/// (`claude-opus-5-5`, `sonnet[1m]`), else the value cut to chip rules.
+fn model_badge(model: &str) -> Option<String> {
+    let model = model.to_lowercase();
+    for family in ["opus", "sonnet", "haiku", "fable"] {
+        if model.contains(family) {
+            return Some(family.to_string());
+        }
+    }
+    let chip: String = model
+        .chars()
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
+        .take(12)
+        .collect();
+    (!chip.is_empty()).then_some(chip)
+}
+
 /// What the sidebar and `--agent-list` know about one attach thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThreadAttention {
@@ -137,6 +183,10 @@ pub struct TerminalAttention {
     /// 5 s loop and `--agent-list`, so at most one subprocess runs at a time.
     in_flight: Option<Instant>,
     failures: u8,
+    /// Badges derived from each attached local thread's `state.json`. A poll
+    /// that cannot read the file keeps the last value; an unattached or
+    /// vanished thread drops it.
+    derived: BTreeMap<String, Vec<String>>,
 }
 
 impl TerminalAttention {
@@ -156,6 +206,30 @@ impl TerminalAttention {
 
     pub fn thread(&self, terminal_id: &str) -> Option<ThreadAttention> {
         self.threads.get(terminal_id).copied()
+    }
+
+    /// The derived badges of an attached thread (empty otherwise).
+    pub fn derived_badges(&self, terminal_id: &str) -> Vec<String> {
+        self.derived.get(terminal_id).cloned().unwrap_or_default()
+    }
+
+    /// Records freshly derived badges (only for threads that read fine).
+    pub fn apply_derived(
+        &mut self,
+        derived: BTreeMap<String, Vec<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        for (id, badges) in derived {
+            let attached = self.threads.get(&id).is_some_and(|thread| thread.attached);
+            if attached && self.derived.get(&id) != Some(&badges) {
+                self.derived.insert(id, badges);
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
     }
 
     /// 1 per blocked session, 0 otherwise (the CLI exposes no request count).
@@ -290,11 +364,37 @@ impl TerminalAttention {
                 next
             }
         };
-        if next != self.threads {
+        let before = self.derived.len();
+        self.derived
+            .retain(|id, _| next.get(id).is_some_and(|thread| thread.attached));
+        if next != self.threads || self.derived.len() != before {
             self.threads = next;
             cx.notify();
         }
     }
+}
+
+/// CPZed: the chips of a terminal thread: derived ones first, then the
+/// explicitly set (`--badge` / `--agent-set-badges`) ones that are not already
+/// shown, at most [`MAX_BADGES`].
+pub fn thread_badges(terminal_id: &str, cx: &App) -> Vec<String> {
+    let derived = TerminalAttention::try_global(cx)
+        .map(|attention| attention.read(cx).derived_badges(terminal_id))
+        .unwrap_or_default();
+    let manual = TerminalRestoreStore::try_global(cx)
+        .map(|store| store.read(cx).badges(terminal_id))
+        .unwrap_or_default();
+    merge_badges(derived, manual)
+}
+
+pub fn merge_badges(mut derived: Vec<String>, manual: Vec<String>) -> Vec<String> {
+    for badge in manual {
+        if !derived.contains(&badge) {
+            derived.push(badge);
+        }
+    }
+    derived.truncate(MAX_BADGES);
+    derived
 }
 
 /// `false` when there is no `claude attach` thread: then no subprocess at all.
@@ -442,7 +542,7 @@ async fn poll_threads(
     }
     let need_fetch = should_poll(&targets);
     let local_targets = targets.clone();
-    let (json, running, jobs) = cx
+    let (json, running, jobs, derived) = cx
         .background_executor()
         .spawn(async move {
             let json = if need_fetch {
@@ -457,19 +557,24 @@ async fn poll_threads(
                     Some((id, probe_running(target, probe)?))
                 })
                 .collect();
+            let mut derived = BTreeMap::new();
             let jobs = jobs_dir.map(|dir| {
                 let mut jobs = BTreeMap::new();
                 for (thread, target) in &local_targets {
                     let id = json
                         .as_deref()
                         .and_then(|json| find_session_id(json, target));
-                    if let Some(state) = id.and_then(|id| read_job_state(&dir, &id)) {
+                    let Some(job) = id.and_then(|id| JobState::read(&dir, &id)) else {
+                        continue;
+                    };
+                    if let Some(state) = job_session_state(&job) {
                         jobs.insert(thread.clone(), state);
                     }
+                    derived.insert(thread.clone(), derive_badges(&job));
                 }
                 jobs
             });
-            (json, running, jobs)
+            (json, running, jobs, derived)
         })
         .await;
     cx.update(|cx| {
@@ -481,7 +586,8 @@ async fn poll_threads(
                 jobs.as_ref(),
                 json.as_deref(),
                 cx,
-            )
+            );
+            this.apply_derived(derived, cx);
         })
     });
 }
@@ -999,5 +1105,93 @@ mod tests {
             assert_eq!(store.thread("r2").map(|t| t.attached), Some(false));
             assert_eq!(store.total_pending(), 1);
         });
+    }
+
+    fn badges_of(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Badges come from state.json, in the order model, bg|fg, rc. Temp jobs
+    /// dir only, never the real ~/.claude.
+    #[test]
+    fn badges_derive_from_state_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = dir.path();
+        write_job(
+            jobs,
+            "aaaa0001",
+            r#"{"template":"bg","respawnFlags":["--name","x","--model","claude-opus-5-5","--remote-control","x"]}"#,
+        );
+        write_job(
+            jobs,
+            "aaaa0002",
+            r#"{"respawnFlags":["--model","sonnet[1m]"]}"#,
+        );
+        write_job(jobs, "aaaa0003", r#"{"template":"bg","respawnFlags":[]}"#);
+        write_job(
+            jobs,
+            "aaaa0004",
+            r#"{"respawnFlags":["--model","Mystery_Model-9-long-name"]}"#,
+        );
+        let derive = |id| derive_badges(&JobState::read(jobs, id).unwrap());
+        assert_eq!(derive("aaaa0001"), badges_of(&["opus", "bg", "rc"]));
+        assert_eq!(derive("aaaa0002"), badges_of(&["sonnet", "fg"]));
+        assert_eq!(derive("aaaa0003"), badges_of(&["bg"]));
+        assert_eq!(derive("aaaa0004"), badges_of(&["mysterymodel", "fg"]));
+    }
+
+    /// Derived badges follow a model change, survive an unreadable poll, and
+    /// vanish when the thread is no longer attached; manual chips trail them.
+    #[gpui::test]
+    fn derived_badges_follow_state_and_attachment(cx: &mut gpui::TestAppContext) {
+        let store = cx.update(|cx| TerminalAttention::init(cx));
+        let apply = |cx: &mut gpui::TestAppContext, running: bool, derived: &[(&str, &[&str])]| {
+            let running: BTreeMap<String, bool> = [("t1".to_string(), running)].into();
+            let derived: BTreeMap<String, Vec<String>> = derived
+                .iter()
+                .map(|(id, b)| (id.to_string(), badges_of(b)))
+                .collect();
+            store.update(cx, |store, cx| {
+                store.apply_with_running(
+                    &targets(),
+                    &BTreeSet::new(),
+                    &running,
+                    None,
+                    Some(JSON),
+                    cx,
+                );
+                store.apply_derived(derived, cx);
+            });
+        };
+        let read =
+            |cx: &mut gpui::TestAppContext| store.read_with(cx, |s, _| s.derived_badges("t1"));
+        apply(cx, true, &[("t1", &["sonnet", "bg", "rc"])]);
+        assert_eq!(read(cx), badges_of(&["sonnet", "bg", "rc"]));
+        // Restarted on another model.
+        apply(cx, true, &[("t1", &["opus", "bg", "rc"])]);
+        assert_eq!(read(cx), badges_of(&["opus", "bg", "rc"]));
+        // state.json unreadable this poll: keeps the last.
+        apply(cx, true, &[]);
+        assert_eq!(read(cx), badges_of(&["opus", "bg", "rc"]));
+        // Terminal no longer runs the attach: none, even if a read succeeded.
+        apply(cx, false, &[("t1", &["opus", "bg", "rc"])]);
+        assert!(read(cx).is_empty());
+    }
+
+    #[test]
+    fn manual_badges_follow_derived_without_duplicates_up_to_four() {
+        assert_eq!(
+            merge_badges(badges_of(&["opus", "bg"]), badges_of(&["bg", "mine", "x"])),
+            badges_of(&["opus", "bg", "mine", "x"])
+        );
+        assert_eq!(
+            merge_badges(badges_of(&["opus", "bg", "rc"]), badges_of(&["a", "b"])),
+            badges_of(&["opus", "bg", "rc", "a"])
+        );
+        // Unattached: derived is empty, manual chips remain.
+        assert_eq!(
+            merge_badges(Vec::new(), badges_of(&["a"])),
+            badges_of(&["a"])
+        );
     }
 }

@@ -600,11 +600,7 @@ pub fn annotate_agent_list(list: &mut serde_json::Value, cx: &App) {
         // BADGES (append-only): chips, whether the thread is open, whether
         // its terminal still runs `claude attach` on a live session, and the last terminal output
         // time (null: the terminal exposes no such timestamp).
-        row["badges"] = restore
-            .as_ref()
-            .map(|store| store.read(cx).badges(&id))
-            .unwrap_or_default()
-            .into();
+        row["badges"] = agent_ui::terminal_attention::thread_badges(&id, cx).into();
         row["open"] = state.open.into();
         row["attached"] = agent_ui::terminal_attention::TerminalAttention::try_global(cx)
             .and_then(|attention| attention.read(cx).thread(&id))
