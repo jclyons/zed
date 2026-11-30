@@ -1180,7 +1180,12 @@ mod tests {
             "aaaa0004",
             r#"{"respawnFlags":["--model","Mystery_Model-9-long-name"]}"#,
         );
+        write_job(jobs, "aaaa0006", r#"{"template":"interactive"}"#);
+        write_job(jobs, "aaaa0007", r#"{"template":"fg"}"#);
         let derive = |id| derive_badges(&JobState::read(jobs, id).unwrap());
+        // Any template other than `bg` is a foreground session.
+        assert_eq!(derive("aaaa0006"), badges_of(&["fg"]));
+        assert_eq!(derive("aaaa0007"), badges_of(&["fg"]));
         assert_eq!(derive("aaaa0001"), badges_of(&["opus", "bg", "rc"]));
         // No template: neither bg nor fg.
         assert_eq!(derive("aaaa0002"), badges_of(&["sonnet"]));
@@ -1301,5 +1306,86 @@ mod tests {
             cx.update(|cx| thread_badges("t1", cx)),
             badges_of(&["mine"])
         );
+    }
+
+    /// One poll of the single attached thread `t1` (session aaaa1111).
+    async fn poll_t1(
+        store: &Entity<TerminalAttention>,
+        jobs: &std::path::Path,
+        cx: &mut gpui::AsyncApp,
+    ) {
+        let threads = AttachThreads {
+            local: [("t1".to_string(), "aaaa1111".to_string())].into(),
+            remote: BTreeSet::new(),
+            typed: [("t1".to_string(), "aaaa1111".to_string())].into(),
+        };
+        let probe: ForegroundProbe = Some(Box::new(|| {
+            Some(vec!["claude".into(), "attach".into(), "aaaa1111".into()])
+        }));
+        poll_threads(
+            store,
+            threads,
+            vec![("t1".to_string(), probe)],
+            Some(jobs.to_path_buf()),
+            || Some(JSON.to_string()),
+            cx,
+        )
+        .await
+    }
+
+    /// A poll whose state.json vanished (or is garbage) keeps the last derived
+    /// badges, through the real `poll_threads` path. Temp dir only.
+    #[gpui::test]
+    async fn poll_threads_keeps_last_badges_when_state_json_goes_missing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = cx.update(|cx| TerminalAttention::init(cx));
+        let dir = tempfile::tempdir().unwrap();
+        let mut async_cx = cx.to_async();
+        let read =
+            |cx: &mut gpui::TestAppContext| store.read_with(cx, |s, _| s.derived_badges("t1"));
+        write_job(
+            dir.path(),
+            "aaaa1111",
+            r#"{"state":"working","template":"bg","respawnFlags":["--model","opus"]}"#,
+        );
+        poll_t1(&store, dir.path(), &mut async_cx).await;
+        assert_eq!(read(cx), badges_of(&["opus", "bg"]));
+        // The file goes missing: the last value stays.
+        std::fs::remove_file(dir.path().join("aaaa1111").join("state.json")).unwrap();
+        poll_t1(&store, dir.path(), &mut async_cx).await;
+        assert_eq!(read(cx), badges_of(&["opus", "bg"]));
+        // Garbage content: same.
+        write_job(dir.path(), "aaaa1111", "garbage");
+        poll_t1(&store, dir.path(), &mut async_cx).await;
+        assert_eq!(read(cx), badges_of(&["opus", "bg"]));
+        // A readable file with a new model updates it.
+        write_job(
+            dir.path(),
+            "aaaa1111",
+            r#"{"state":"working","template":"bg","respawnFlags":["--model","sonnet"]}"#,
+        );
+        poll_t1(&store, dir.path(), &mut async_cx).await;
+        assert_eq!(read(cx), badges_of(&["sonnet", "bg"]));
+    }
+
+    /// Before any poll has run there is no attach verdict: stored chips show
+    /// unchanged (no derived ones, nothing hidden).
+    #[gpui::test]
+    async fn thread_badges_before_any_poll_show_stored_chips(cx: &mut gpui::TestAppContext) {
+        let db = db::kvp::KeyValueStore::open_test_db("autobadge_before_poll").await;
+        let restore = cx.update(|cx| {
+            let restore = TerminalRestoreStore::init_with_db(db, cx);
+            TerminalAttention::init(cx);
+            restore
+        });
+        restore.update(cx, |store, cx| {
+            store.set_badges("t1", badges_of(&["bg", "opus", "mine"]), cx)
+        });
+        assert_eq!(
+            cx.update(|cx| thread_badges("t1", cx)),
+            badges_of(&["bg", "opus", "mine"])
+        );
+        assert!(cx.update(|cx| thread_badges("other", cx)).is_empty());
     }
 }
