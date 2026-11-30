@@ -128,18 +128,14 @@ pub fn derive_badges(job: &JobState) -> Vec<String> {
     if let Some(model) = job.respawn_flag_value("--model").and_then(model_badge) {
         badges.push(model);
     }
-    badges.push(
-        if job.template.as_deref() == Some("bg") {
-            "bg"
-        } else {
-            "fg"
-        }
-        .to_string(),
-    );
+    // No template: unknown, so neither chip (never guessed as `fg`).
+    if let Some(template) = job.template.as_deref() {
+        badges.push(if template == "bg" { "bg" } else { "fg" }.to_string());
+    }
     if job
         .respawn_flags
         .iter()
-        .any(|flag| flag == "--remote-control")
+        .any(|flag| flag == "--remote-control" || flag.starts_with("--remote-control="))
     {
         badges.push("rc".to_string());
     }
