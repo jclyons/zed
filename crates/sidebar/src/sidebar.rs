@@ -6895,9 +6895,7 @@ impl Sidebar {
         // CPZed badges: chips, pending-input badge, child count, and the status
         // glyph moved from the title's left to the right edge.
         let terminal_key_string = terminal.metadata.terminal_id.to_key_string();
-        let badges = TerminalRestoreStore::try_global(cx)
-            .map(|store| store.read(cx).badges(&terminal_key_string))
-            .unwrap_or_default();
+        let badges = agent_ui::terminal_attention::thread_badges(&terminal_key_string, cx);
         let attention = TerminalAttention::try_global(cx)
             .and_then(|attention| attention.read(cx).thread(&terminal_key_string));
         let pending = TerminalAttention::try_global(cx).map_or(0, |attention| {

@@ -600,11 +600,7 @@ pub fn annotate_agent_list(list: &mut serde_json::Value, cx: &App) {
         // BADGES (append-only): chips, whether the thread is open, whether
         // its terminal still runs `claude attach` on a live session, and the last terminal output
         // time (null: the terminal exposes no such timestamp).
-        row["badges"] = restore
-            .as_ref()
-            .map(|store| store.read(cx).badges(&id))
-            .unwrap_or_default()
-            .into();
+        row["badges"] = agent_ui::terminal_attention::thread_badges(&id, cx).into();
         row["open"] = state.open.into();
         row["attached"] = agent_ui::terminal_attention::TerminalAttention::try_global(cx)
             .and_then(|attention| attention.read(cx).thread(&id))
@@ -2838,7 +2834,9 @@ mod tests {
                     },
                     cx,
                 );
-                store.set_badges("a", vec!["bg".into(), "opus".into()], cx);
+                store.set_badges("a", vec!["bg".into(), "opus".into(), "mine".into()], cx);
+                // Detached thread: its stored agent chip is not shown.
+                store.set_badges("b", vec!["opus".into(), "keep".into()], cx);
                 store.set(
                     "b",
                     agent_ui::terminal_restore_store::TerminalRestoreState {
@@ -2862,12 +2860,24 @@ mod tests {
                     cx,
                 )
             });
+            // CPZED-AUTOBADGE: the derived chips win over the stored ones of
+            // the same kind; free-form stored labels follow.
+            attention.update(cx, |attention, cx| {
+                attention.apply_derived(
+                    [(
+                        "a".to_string(),
+                        vec!["sonnet".to_string(), "bg".to_string()],
+                    )]
+                    .into(),
+                    cx,
+                )
+            });
             annotate_agent_list(&mut list, cx);
         });
-        assert_eq!(list[0]["badges"], json!(["bg", "opus"]));
+        assert_eq!(list[0]["badges"], json!(["sonnet", "bg", "mine"]));
         assert_eq!(list[0]["open"], json!(true));
         assert_eq!(list[0]["attached"], json!(true));
-        assert_eq!(list[1]["badges"], json!([]));
+        assert_eq!(list[1]["badges"], json!(["keep"]));
         assert_eq!(list[1]["open"], json!(false));
         assert_eq!(list[1]["attached"], json!(false));
         // A thread with no saved state at all.
