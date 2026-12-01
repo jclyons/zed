@@ -262,6 +262,27 @@ fn split_leading_icon_char(
     ))
 }
 
+/// What `Terminal::title` gives a terminal with no process title (the title a
+/// plain new terminal thread starts with; `agent_panel` treats it as unset).
+const DEFAULT_TERMINAL_TITLE: &str = "Terminal";
+/// Marker `AgentPanel` puts before the title of a stale (dead-target) thread.
+const STALE_PREFIX: &str = "[stale] ";
+
+/// The title of a terminal row. A detached thread (its `claude attach` session
+/// is no longer running) shows the default new-terminal title, not the session
+/// name or attach command it kept; a stale marker is preserved. A title the
+/// user set themselves is always kept.
+fn terminal_row_title(title: SharedString, has_custom_title: bool, detached: bool) -> SharedString {
+    if !detached || has_custom_title {
+        return title;
+    }
+    let stale = title.starts_with(STALE_PREFIX);
+    SharedString::from(format!(
+        "{}{DEFAULT_TERMINAL_TITLE}",
+        if stale { STALE_PREFIX } else { "" }
+    ))
+}
+
 /// The agent glyph is shown only while the terminal still runs the attach;
 /// a thread with no attention info keeps it (nothing says it detached).
 fn attached_glyph(
@@ -6885,11 +6906,25 @@ impl Sidebar {
             self.rename_target == Some(RenameTarget::Terminal(terminal.metadata.terminal_id));
         let rename_title_editor = is_renaming.then(|| self.render_rename_title_editor(cx));
 
-        let display_title = terminal.metadata.display_title();
+        let terminal_key_for_state = terminal.metadata.terminal_id.to_key_string();
+        let detached = TerminalAttention::try_global(cx)
+            .and_then(|attention| attention.read(cx).thread(&terminal_key_for_state))
+            .is_some_and(|attention| !attention.attached);
+        let display_title = terminal_row_title(
+            terminal.metadata.display_title(),
+            terminal.metadata.custom_title.is_some(),
+            detached,
+        );
+        // Search positions index the real title, which a detached row replaces.
+        let highlight_source = if detached && terminal.metadata.custom_title.is_none() {
+            Vec::new()
+        } else {
+            terminal.highlight_positions.clone()
+        };
         let (icon_char, title, highlight_positions) =
-            match split_leading_icon_char(&display_title, &terminal.highlight_positions) {
+            match split_leading_icon_char(&display_title, &highlight_source) {
                 Some((icon_char, title, positions)) => (Some(icon_char), title, positions),
-                None => (None, display_title, terminal.highlight_positions.clone()),
+                None => (None, display_title, highlight_source.clone()),
             };
 
         // CPZed badges: chips, pending-input badge, child count, and the status
@@ -6921,6 +6956,7 @@ impl Sidebar {
         let terminal_item = ThreadItem::new(id, title)
             .base_bg(sidebar_bg)
             .icon(IconName::Terminal)
+            .centered_row(true)
             .when_some(trailing, |this, trailing| this.title_trailing(trailing))
             .worktrees(worktrees)
             .timestamp(timestamp)
@@ -8754,6 +8790,41 @@ fn dump_single_workspace(workspace: &Workspace, output: &mut String, cx: &gpui::
     }
 
     writeln!(output).ok();
+}
+
+#[cfg(test)]
+mod terminal_row_title_tests {
+    use super::*;
+
+    #[test]
+    fn detached_rows_show_the_default_terminal_title() {
+        assert_eq!(DEFAULT_TERMINAL_TITLE, "Terminal");
+        for kept in ["✳ cpzed-reviewer", "claude attach abc123", "cpzed-manager"] {
+            assert_eq!(
+                terminal_row_title(kept.into(), false, true).as_ref(),
+                "Terminal",
+                "{kept}"
+            );
+            // Live (or unknown) threads keep their name.
+            assert_eq!(terminal_row_title(kept.into(), false, false).as_ref(), kept);
+        }
+    }
+
+    #[test]
+    fn detached_rows_keep_a_user_set_custom_title() {
+        assert_eq!(
+            terminal_row_title("My build box".into(), true, true).as_ref(),
+            "My build box"
+        );
+    }
+
+    #[test]
+    fn detached_stale_rows_keep_their_stale_marker() {
+        assert_eq!(
+            terminal_row_title("[stale] ✳ cpzed-reviewer".into(), false, true).as_ref(),
+            "[stale] Terminal"
+        );
+    }
 }
 
 #[cfg(test)]

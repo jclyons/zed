@@ -51,6 +51,55 @@ pub(crate) fn chip_accent(kind: ChipKind, colors: &ThemeColors) -> Hsla {
     }
 }
 
+/// Minimum contrast of chip text over its own fill (WCAG AA, normal text).
+pub(crate) const CHIP_TEXT_CONTRAST: f32 = 4.5;
+/// Minimum contrast of a chip border (and the status glyph) over the panel.
+pub(crate) const CHIP_EDGE_CONTRAST: f32 = 3.0;
+
+/// Moves `fg` toward `toward` (the theme's text color) in 5% steps until its
+/// contrast over `bg` (composited on `base`) reaches `min`. A color that is
+/// already readable is returned unchanged, so a theme that passes today does
+/// not change.
+pub(crate) fn readable(fg: Hsla, bg: Hsla, base: Hsla, toward: Hsla, min: f32) -> Hsla {
+    let mut color = fg;
+    for step in 1..=20 {
+        if contrast(color, bg, base) >= min {
+            break;
+        }
+        color = fg.blend(toward.opacity(step as f32 * 0.05));
+    }
+    color
+}
+
+/// Text color of a chip: its accent, brightened toward the theme text color
+/// until it reads at 4.5:1 over the chip's own fill.
+pub(crate) fn chip_text(kind: ChipKind, colors: &ThemeColors) -> Hsla {
+    readable(
+        chip_accent(kind, colors),
+        chip_fill(kind, colors),
+        colors.panel_background,
+        colors.text,
+        CHIP_TEXT_CONTRAST,
+    )
+}
+
+/// Border color of a chip: the accent at 60% (as before) over the panel, raised
+/// until the edge reads at 3:1 against the panel.
+pub(crate) fn chip_border(kind: ChipKind, colors: &ThemeColors) -> Hsla {
+    let panel = colors.panel_background;
+    let soft = chip_accent(kind, colors).opacity(0.6);
+    if contrast(panel.blend(soft), panel, panel) >= CHIP_EDGE_CONTRAST {
+        return soft;
+    }
+    readable(
+        chip_accent(kind, colors),
+        panel,
+        panel,
+        colors.text,
+        CHIP_EDGE_CONTRAST,
+    )
+}
+
 /// Fill of a chip: the accent tinted at 15% over the panel background.
 pub(crate) fn chip_fill(kind: ChipKind, colors: &ThemeColors) -> Hsla {
     match kind {
@@ -66,15 +115,22 @@ pub(crate) fn state_color(
     status: &StatusColors,
     colors: &ThemeColors,
 ) -> Hsla {
-    match state {
+    let color = match state {
         Some(SessionState::Working) => status.info,
         Some(SessionState::Blocked) => status.warning,
         Some(SessionState::Done) => status.success,
         _ => colors.text_muted,
-    }
+    };
+    // The glyph sits on the row (panel) background: keep it at 3:1 there.
+    readable(
+        color,
+        gpui::transparent_black(),
+        colors.panel_background,
+        colors.text,
+        CHIP_EDGE_CONTRAST,
+    )
 }
 
-#[cfg(test)]
 fn channel(value: f32) -> f32 {
     if value <= 0.03928 {
         value / 12.92
@@ -83,14 +139,12 @@ fn channel(value: f32) -> f32 {
     }
 }
 
-#[cfg(test)]
 fn luminance(color: Hsla) -> f32 {
     let rgb = color.to_rgb();
     0.2126 * channel(rgb.r) + 0.7152 * channel(rgb.g) + 0.0722 * channel(rgb.b)
 }
 
 /// WCAG contrast ratio of `fg` over `bg` (alpha of `bg` composited on `base`).
-#[cfg(test)]
 pub(crate) fn contrast(fg: Hsla, bg: Hsla, base: Hsla) -> f32 {
     let bg = base.blend(bg);
     let (a, b) = (luminance(fg), luminance(bg));
@@ -115,17 +169,16 @@ pub(crate) fn child_tooltip(count: usize) -> String {
 
 fn chip(text: SharedString, kind: ChipKind, cx: &App) -> AnyElement {
     let colors = cx.theme().colors();
-    let accent = chip_accent(kind, colors);
     div()
         .px_1()
         .rounded_sm()
         .border_1()
-        .border_color(accent.opacity(0.6))
+        .border_color(chip_border(kind, colors))
         .bg(chip_fill(kind, colors))
         .child(
             Label::new(text)
                 .size(LabelSize::XSmall)
-                .color(Color::Custom(accent)),
+                .color(Color::Custom(chip_text(kind, colors))),
         )
         .into_any_element()
 }
@@ -149,8 +202,25 @@ fn child_count_chip(count: usize, cx: &App) -> AnyElement {
 }
 
 /// Text and fill of the red pending badge.
+/// The number keeps the editor foreground when it reads (3:1) over the red
+/// fill; otherwise white or black, whichever reads better (One Dark's red
+/// fill under its light foreground was 1.5:1).
 pub(crate) fn pending_colors(colors: &ThemeColors, status: &StatusColors) -> (Hsla, Hsla) {
-    (colors.editor_foreground, status.error)
+    let fill = status.error;
+    let ratio = |text: Hsla| contrast(text, fill, colors.panel_background);
+    let preferred = colors.editor_foreground;
+    if ratio(preferred) >= CHIP_EDGE_CONTRAST {
+        return (preferred, fill);
+    }
+    let (white, black) = (gpui::white(), gpui::black());
+    (
+        if ratio(white) >= ratio(black) {
+            white
+        } else {
+            black
+        },
+        fill,
+    )
 }
 
 /// Red numeric badge (hidden at 0).
@@ -262,11 +332,140 @@ mod tests {
     use super::*;
     use theme::{StatusColors, ThemeColors};
 
-    fn themes() -> Vec<(&'static str, ThemeColors, StatusColors)> {
+    fn themes() -> Vec<(String, ThemeColors, StatusColors)> {
         vec![
-            ("light", ThemeColors::light(), StatusColors::light()),
-            ("dark", ThemeColors::dark(), StatusColors::dark()),
+            ("light".into(), ThemeColors::light(), StatusColors::light()),
+            ("dark".into(), ThemeColors::dark(), StatusColors::dark()),
         ]
+    }
+
+    /// Every bundled theme (read-only, from `assets/themes` in the repo; no
+    /// home directory, keychain or app data is touched).
+    fn bundled_themes() -> Vec<(String, ThemeColors, StatusColors)> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/themes");
+        let mut out = Vec::new();
+        for family in std::fs::read_dir(&root).expect("assets/themes") {
+            let dir = family.expect("entry").path();
+            if !dir.is_dir() {
+                continue;
+            }
+            for file in std::fs::read_dir(&dir).expect("family dir") {
+                let path = file.expect("entry").path();
+                if path.extension().is_none_or(|ext| ext != "json") {
+                    continue;
+                }
+                let bytes = std::fs::read(&path).expect("read theme");
+                let content = theme_settings::deserialize_user_theme(&bytes).expect("parse theme");
+                for theme in theme_settings::refine_theme_family(content).themes {
+                    out.push((
+                        theme.name.to_string(),
+                        theme.styles.colors.clone(),
+                        theme.styles.status.clone(),
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    fn every_theme() -> Vec<(String, ThemeColors, StatusColors)> {
+        let mut all = themes();
+        all.extend(bundled_themes());
+        all
+    }
+
+    const KINDS: [ChipKind; 8] = [
+        ChipKind::Bg,
+        ChipKind::Fg,
+        ChipKind::Opus,
+        ChipKind::Sonnet,
+        ChipKind::Fable,
+        ChipKind::Haiku,
+        ChipKind::Rc,
+        ChipKind::Other,
+    ];
+
+    #[test]
+    fn bundled_themes_include_gruvbox_dark_and_light_and_dark_variants() {
+        let names: Vec<String> = bundled_themes()
+            .into_iter()
+            .map(|(name, ..)| name)
+            .collect();
+        for expected in [
+            "Gruvbox Dark",
+            "Gruvbox Dark Hard",
+            "Gruvbox Dark Soft",
+            "One Dark",
+        ] {
+            assert!(
+                names.iter().any(|name| name == expected),
+                "{expected} in {names:?}"
+            );
+        }
+        assert!(names.len() >= 10, "{names:?}");
+    }
+
+    #[test]
+    fn chip_text_border_and_glyph_meet_contrast_in_every_bundled_theme() {
+        for (name, colors, status) in every_theme() {
+            let colors = &colors;
+            for kind in KINDS {
+                let text = contrast(
+                    chip_text(kind, colors),
+                    chip_fill(kind, colors),
+                    colors.panel_background,
+                );
+                assert!(text >= CHIP_TEXT_CONTRAST, "{name} {kind:?} text {text}");
+                let border = contrast(
+                    colors.panel_background.blend(chip_border(kind, colors)),
+                    colors.panel_background,
+                    colors.panel_background,
+                );
+                assert!(
+                    border >= CHIP_EDGE_CONTRAST,
+                    "{name} {kind:?} border {border}"
+                );
+            }
+            for state in [
+                None,
+                Some(SessionState::Working),
+                Some(SessionState::Blocked),
+                Some(SessionState::Done),
+                Some(SessionState::Other),
+            ] {
+                let glyph = contrast(
+                    state_color(state, &status, colors),
+                    gpui::transparent_black(),
+                    colors.panel_background,
+                );
+                assert!(
+                    glyph >= CHIP_EDGE_CONTRAST,
+                    "{name} {state:?} glyph {glyph}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn readable_colors_never_get_worse_than_the_raw_accent() {
+        // A theme that already passes keeps its color exactly (light themes
+        // do not regress): `readable` only moves a failing color.
+        for (name, colors, _) in every_theme() {
+            let colors = &colors;
+            for kind in KINDS {
+                let accent = chip_accent(kind, colors);
+                let fill = chip_fill(kind, colors);
+                let before = contrast(accent, fill, colors.panel_background);
+                let after = contrast(chip_text(kind, colors), fill, colors.panel_background);
+                assert!(
+                    after + 0.001 >= before,
+                    "{name} {kind:?} {before} -> {after}"
+                );
+                if before >= CHIP_TEXT_CONTRAST {
+                    assert_eq!(chip_text(kind, colors), accent, "{name} {kind:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -306,20 +505,11 @@ mod tests {
 
     #[test]
     fn chip_text_is_readable_in_light_and_dark() {
-        for (name, colors, status) in themes() {
+        for (name, colors, status) in every_theme() {
             let colors = &colors;
-            for kind in [
-                ChipKind::Bg,
-                ChipKind::Fg,
-                ChipKind::Opus,
-                ChipKind::Sonnet,
-                ChipKind::Fable,
-                ChipKind::Haiku,
-                ChipKind::Rc,
-                ChipKind::Other,
-            ] {
+            for kind in KINDS {
                 let ratio = contrast(
-                    chip_accent(kind, colors),
+                    chip_text(kind, colors),
                     chip_fill(kind, colors),
                     colors.panel_background,
                 );
@@ -341,25 +531,25 @@ mod tests {
 
     #[test]
     fn state_colors_follow_the_status_mapping() {
-        for (_, colors, status) in themes() {
+        // The raw status color is used unchanged when it already reads at 3:1
+        // on the panel; otherwise it is moved toward the theme text color.
+        for (name, colors, status) in every_theme() {
             let (colors, status) = (&colors, &status);
-            assert_eq!(
-                state_color(Some(SessionState::Working), status, colors),
-                status.info
-            );
-            assert_eq!(
-                state_color(Some(SessionState::Blocked), status, colors),
-                status.warning
-            );
-            assert_eq!(
-                state_color(Some(SessionState::Done), status, colors),
-                status.success
-            );
-            assert_eq!(
-                state_color(Some(SessionState::Other), status, colors),
-                colors.text_muted
-            );
-            assert_eq!(state_color(None, status, colors), colors.text_muted);
+            for (state, raw) in [
+                (Some(SessionState::Working), status.info),
+                (Some(SessionState::Blocked), status.warning),
+                (Some(SessionState::Done), status.success),
+                (Some(SessionState::Other), colors.text_muted),
+                (None, colors.text_muted),
+            ] {
+                let got = state_color(state, status, colors);
+                let raw_ratio = contrast(raw, gpui::transparent_black(), colors.panel_background);
+                if raw_ratio >= CHIP_EDGE_CONTRAST {
+                    assert_eq!(got, raw, "{name} {state:?}");
+                } else {
+                    assert_ne!(got, raw, "{name} {state:?}");
+                }
+            }
         }
     }
 
