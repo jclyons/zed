@@ -281,13 +281,13 @@ fn row_edge_fade(is_truncated: bool, opaque_window: bool, has_trailing: bool) ->
     is_truncated && opaque_window && !has_trailing
 }
 
-/// Fade behind the hover action slot: skipped when a trailing row sits before it.
 /// Whether the title label truncates with an ellipsis. Centered rows always do:
 /// the title gives way to the chips instead of fading under them.
 fn title_truncates(opaque_window: bool, centered_row: bool) -> bool {
     !opaque_window || centered_row
 }
 
+/// Fade behind the hover action slot: skipped when a trailing row sits before it.
 fn hover_fade(opaque_window: bool, has_trailing: bool) -> bool {
     opaque_window && !has_trailing
 }
@@ -526,7 +526,13 @@ impl RenderOnce for ThreadItem {
                     has_project_name || has_project_paths || has_worktree,
                     |this| {
                         this.when_some(self.project_name, |this, name| {
-                            this.child(Label::new(name).size(LabelSize::Small).color(Color::Muted))
+                            this.child(
+                                div()
+                                    .debug_selector(|| "thread-item-project".to_owned())
+                                    .child(
+                                        Label::new(name).size(LabelSize::Small).color(Color::Muted),
+                                    ),
+                            )
                         })
                         .when(
                             has_project_name && (has_project_paths || has_worktree),
@@ -648,10 +654,15 @@ impl RenderOnce for ThreadItem {
                                     .items_center()
                                     .debug_selector(|| "thread-item-title-row".to_owned())
                                     .child(
-                                        div()
+                                        h_flex()
                                             .min_w_0()
                                             .debug_selector(|| "thread-item-title-text".to_owned())
-                                            .child(title_label),
+                                            .child(title_label)
+                                            // Zero-size end marker: it lies past the clip only
+                                            // when the label failed to truncate.
+                                            .child(div().flex_none().size_0().debug_selector(
+                                                || "thread-item-title-end".to_owned(),
+                                            )),
                                     ),
                             )
                             .children(metadata_row),
@@ -1273,6 +1284,7 @@ mod tests {
             title_text: get("thread-item-title-text"),
             trailing: get("thread-item-trailing"),
             chevron: get("thread-item-chevron"),
+            title_end: get("thread-item-title-end"),
             slot: get("thread-item-action-slot"),
         }
     }
@@ -1283,6 +1295,7 @@ mod tests {
         title_text: Bounds<Pixels>,
         trailing: Bounds<Pixels>,
         chevron: Bounds<Pixels>,
+        title_end: Bounds<Pixels>,
         slot: Bounds<Pixels>,
     }
 
@@ -1332,6 +1345,14 @@ mod tests {
                     row.title_text.size.width < natural,
                     "title not truncated at {width}: {:?} vs natural {natural:?}",
                     row.title_text
+                );
+                // The label itself truncates (ellipsis): its end lies inside the
+                // clip, before the chips, instead of running on under them.
+                assert!(
+                    row.title_end.right() <= row.trailing.left(),
+                    "title label not truncated at {width}: end {:?} chips {:?}",
+                    row.title_end,
+                    row.trailing
                 );
                 // The narrowest width still shows a few characters.
                 assert!(
@@ -1392,17 +1413,18 @@ mod tests {
         assert_eq!(one.title.size.height, two.title.size.height);
         assert_eq!(one.title.size.height, rems(1.5).to_pixels(px(16.)));
         // The metadata line starts at the title's x: no leading icon spacer.
-        let metadata = {
+        let project = {
             let (_view, cx) = cx.add_window_view(|_, _| CenteredRowView {
                 width: 300.,
                 hovered: false,
                 two_line: true,
             });
             cx.run_until_parked();
-            cx.debug_bounds("thread-item-metadata")
-                .expect("metadata bounds")
+            cx.debug_bounds("thread-item-project")
+                .expect("project bounds")
         };
-        assert_eq!(metadata.left(), two.title_text.left());
+        // The first metadata child (the project name) starts at the title's x.
+        assert_eq!(project.left(), two.title_text.left());
     }
 
     #[test]
