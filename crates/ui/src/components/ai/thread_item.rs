@@ -282,6 +282,12 @@ fn row_edge_fade(is_truncated: bool, opaque_window: bool, has_trailing: bool) ->
 }
 
 /// Fade behind the hover action slot: skipped when a trailing row sits before it.
+/// Whether the title label truncates with an ellipsis. Centered rows always do:
+/// the title gives way to the chips instead of fading under them.
+fn title_truncates(opaque_window: bool, centered_row: bool) -> bool {
+    !opaque_window || centered_row
+}
+
 fn hover_fade(opaque_window: bool, has_trailing: bool) -> bool {
     opaque_window && !has_trailing
 }
@@ -414,7 +420,9 @@ impl RenderOnce for ThreadItem {
         } else if self.title_generating {
             Label::new(title)
                 .color(Color::Muted)
-                .when(!opaque_window || centered_row, |label| label.truncate())
+                .when(title_truncates(opaque_window, centered_row), |label| {
+                    label.truncate()
+                })
                 .with_animation(
                     "generating-title",
                     Animation::new(Duration::from_secs(2))
@@ -426,12 +434,16 @@ impl RenderOnce for ThreadItem {
         } else if highlight_positions.is_empty() {
             Label::new(title)
                 .when_some(self.title_label_color, |label, color| label.color(color))
-                .when(!opaque_window || centered_row, |label| label.truncate())
+                .when(title_truncates(opaque_window, centered_row), |label| {
+                    label.truncate()
+                })
                 .into_any_element()
         } else {
             HighlightedLabel::new(title, highlight_positions)
                 .when_some(self.title_label_color, |label, color| label.color(color))
-                .when(!opaque_window || centered_row, |label| label.truncate())
+                .when(title_truncates(opaque_window, centered_row), |label| {
+                    label.truncate()
+                })
                 .into_any_element()
         };
 
@@ -501,6 +513,7 @@ impl RenderOnce for ThreadItem {
         let metadata_row = has_metadata.then(|| {
             h_flex()
                 .gap_1p5()
+                .debug_selector(|| "thread-item-metadata".to_owned())
                 .when(!centered_row, |this| this.child(icon_container()))
                 .when(self.archived, |this| {
                     this.child(
@@ -637,7 +650,6 @@ impl RenderOnce for ThreadItem {
                                     .child(
                                         div()
                                             .min_w_0()
-                                            .overflow_hidden()
                                             .debug_selector(|| "thread-item-title-text".to_owned())
                                             .child(title_label),
                                     ),
@@ -657,9 +669,11 @@ impl RenderOnce for ThreadItem {
                             .flex_none()
                             .w(px(ACTION_SLOT_WIDTH))
                             .justify_end()
+                            .debug_selector(|| "thread-item-action-slot".to_owned())
                             .children(action.map(|slot| {
                                 h_flex()
                                     .pr_1p5()
+                                    .debug_selector(|| "thread-item-action".to_owned())
                                     .child(slot)
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
@@ -1213,10 +1227,13 @@ mod tests {
             .centered_row(true)
             .icon(IconName::Terminal)
             .title_trailing(
-                h_flex()
-                    .gap_1()
-                    .child(Label::new("sonnet"))
-                    .child(Label::new("bg")),
+                // Content that could shrink if the group were allowed to.
+                h_flex().gap_1().child(
+                    div()
+                        .w(px(120.))
+                        .overflow_hidden()
+                        .child(Label::new("sonnet bg")),
+                ),
             )
             .hovered(self.hovered)
             .action_slot(IconButton::new("close", IconName::Close).icon_size(IconSize::Small));
@@ -1256,6 +1273,7 @@ mod tests {
             title_text: get("thread-item-title-text"),
             trailing: get("thread-item-trailing"),
             chevron: get("thread-item-chevron"),
+            slot: get("thread-item-action-slot"),
         }
     }
 
@@ -1265,6 +1283,7 @@ mod tests {
         title_text: Bounds<Pixels>,
         trailing: Bounds<Pixels>,
         chevron: Bounds<Pixels>,
+        slot: Bounds<Pixels>,
     }
 
     use gpui::{Bounds, Pixels};
@@ -1324,6 +1343,74 @@ mod tests {
                 assert_eq!(row.trailing.size.width, expected, "chips shrank at {width}");
             }
         }
+    }
+
+    #[gpui::test]
+    fn chips_keep_their_width_when_title_and_chips_cannot_both_fit(cx: &mut TestAppContext) {
+        init_theme(cx);
+        let wide = row_bounds(400., false, false, cx).trailing.size.width;
+        for width in [80., 100.] {
+            for hovered in [false, true] {
+                let row = row_bounds(width, hovered, false, cx);
+                assert_eq!(row.trailing.size.width, wide, "chips shrank at {width}");
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn action_slot_is_reserved_on_hover_and_at_rest(cx: &mut TestAppContext) {
+        init_theme(cx);
+        for width in [200., 400.] {
+            let rest = row_bounds(width, false, false, cx).slot;
+            let (_view, vcx) = cx.add_window_view(|_, _| CenteredRowView {
+                width,
+                hovered: true,
+                two_line: false,
+            });
+            vcx.run_until_parked();
+            let hovered = vcx.debug_bounds("thread-item-action-slot").expect("slot");
+            let action = vcx.debug_bounds("thread-item-action").expect("action");
+            let chips = vcx.debug_bounds("thread-item-trailing").expect("chips");
+            // The slot is the same size hovered or not, and is wide enough for
+            // the real close button (so showing it cannot push the chips).
+            assert_eq!(rest.size.width, hovered.size.width, "slot width at {width}");
+            assert!(
+                action.size.width <= hovered.size.width,
+                "action {action:?} wider than slot {hovered:?}"
+            );
+            assert!(rest.size.width > px(0.), "slot reserved at rest");
+            assert!(chips.right() <= action.left(), "button right of chips");
+        }
+    }
+
+    #[gpui::test]
+    fn title_row_height_and_metadata_alignment(cx: &mut TestAppContext) {
+        init_theme(cx);
+        let one = row_bounds(300., false, false, cx);
+        let two = row_bounds(300., false, true, cx);
+        // The title line is the same fixed height with and without metadata.
+        assert_eq!(one.title.size.height, two.title.size.height);
+        assert_eq!(one.title.size.height, rems(1.5).to_pixels(px(16.)));
+        // The metadata line starts at the title's x: no leading icon spacer.
+        let metadata = {
+            let (_view, cx) = cx.add_window_view(|_, _| CenteredRowView {
+                width: 300.,
+                hovered: false,
+                two_line: true,
+            });
+            cx.run_until_parked();
+            cx.debug_bounds("thread-item-metadata")
+                .expect("metadata bounds")
+        };
+        assert_eq!(metadata.left(), two.title_text.left());
+    }
+
+    #[test]
+    fn centered_rows_always_truncate_their_title() {
+        assert!(title_truncates(true, true));
+        assert!(title_truncates(false, true));
+        assert!(title_truncates(false, false));
+        assert!(!title_truncates(true, false));
     }
 
     #[gpui::test]
