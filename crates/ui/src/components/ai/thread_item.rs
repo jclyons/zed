@@ -45,6 +45,7 @@ pub struct ThreadItem {
     title_slot: Option<AnyElement>,
     /// CPZed: chips / status glyph drawn at the right edge of the title row.
     title_trailing: Option<AnyElement>,
+    centered_row: bool,
     title_label_color: Option<Color>,
     title_generating: bool,
     highlight_positions: Vec<usize>,
@@ -80,6 +81,7 @@ impl ThreadItem {
             title: title.into(),
             title_slot: None,
             title_trailing: None,
+            centered_row: false,
             title_label_color: None,
             title_generating: false,
             highlight_positions: Vec::new(),
@@ -148,6 +150,15 @@ impl ThreadItem {
 
     pub fn title_generating(mut self, generating: bool) -> Self {
         self.title_generating = generating;
+        self
+    }
+
+    /// CPZed: lay the row out on one vertical axis (icon, content, chips, action
+    /// slot centered on the full row height), truncate the title with an
+    /// ellipsis before the chips (no fade under them) and reserve the action
+    /// slot's width so nothing moves on hover.
+    pub fn centered_row(mut self, centered: bool) -> Self {
+        self.centered_row = centered;
         self
     }
 
@@ -251,6 +262,14 @@ impl ThreadItem {
     }
 }
 
+/// CPZed: width always reserved for the hover action slot of a centered row
+/// (a small icon button plus its `pr_1p5` padding), hovered or not.
+pub const ACTION_SLOT_WIDTH: f32 = 28.;
+
+/// CPZed: the title of a centered row never shrinks below this (the first few
+/// characters plus the ellipsis); the chips keep their full width.
+pub const MIN_TITLE_WIDTH: f32 = 40.;
+
 /// Fade at the right edge of the title area: used when a trailing row exists,
 /// so the fade never paints over the trailing chips.
 fn title_edge_fade(is_truncated: bool, opaque_window: bool, has_trailing: bool) -> bool {
@@ -298,11 +317,16 @@ impl RenderOnce for ThreadItem {
         // the right edge of the title area, not of the whole row, otherwise it
         // paints over the trailing chips and clips them.
         let has_trailing = self.title_trailing.is_some();
+        let centered_row = self.centered_row;
         let mut gradient_overlay = Some(gradient_overlay);
-        let content_gradient = title_edge_fade(self.is_truncated, opaque_window, has_trailing)
-            .then(|| gradient_overlay.take())
-            .flatten()
-            .map(|gradient| gradient.right(px(0.0)));
+        let content_gradient = title_edge_fade(
+            self.is_truncated && !centered_row,
+            opaque_window,
+            has_trailing,
+        )
+        .then(|| gradient_overlay.take())
+        .flatten()
+        .map(|gradient| gradient.right(px(0.0)));
 
         let separator_color = Color::Custom(color.text_muted.opacity(0.4));
         let dot_separator = || {
@@ -390,7 +414,7 @@ impl RenderOnce for ThreadItem {
         } else if self.title_generating {
             Label::new(title)
                 .color(Color::Muted)
-                .when(!opaque_window, |label| label.truncate())
+                .when(!opaque_window || centered_row, |label| label.truncate())
                 .with_animation(
                     "generating-title",
                     Animation::new(Duration::from_secs(2))
@@ -402,12 +426,12 @@ impl RenderOnce for ThreadItem {
         } else if highlight_positions.is_empty() {
             Label::new(title)
                 .when_some(self.title_label_color, |label, color| label.color(color))
-                .when(!opaque_window, |label| label.truncate())
+                .when(!opaque_window || centered_row, |label| label.truncate())
                 .into_any_element()
         } else {
             HighlightedLabel::new(title, highlight_positions)
                 .when_some(self.title_label_color, |label, color| label.color(color))
-                .when(!opaque_window, |label| label.truncate())
+                .when(!opaque_window || centered_row, |label| label.truncate())
                 .into_any_element()
         };
 
@@ -455,7 +479,7 @@ impl RenderOnce for ThreadItem {
             || has_diff_stats
             || has_timestamp;
 
-        v_flex()
+        let shell = v_flex()
             .id(self.id.clone())
             .cursor_pointer()
             .group("thread-item")
@@ -473,183 +497,231 @@ impl RenderOnce for ThreadItem {
             .when(self.rounded, |s| s.rounded_sm())
             .hover(|s| s.bg(color.ghost_element_hover))
             .active(|s| s.bg(color.ghost_element_active))
-            .on_hover(self.on_hover)
-            .child(
-                h_flex()
-                    .min_w_0()
-                    .w_full()
-                    .h_6()
-                    .gap_2()
-                    .justify_between()
-                    .child(
-                        h_flex()
-                            .id("content")
-                            .relative()
-                            .min_w_0()
-                            .flex_1()
-                            .gap_1p5()
-                            .child(icon)
-                            .child(title_label)
-                            .children(content_gradient),
+            .on_hover(self.on_hover);
+        let metadata_row = has_metadata.then(|| {
+            h_flex()
+                .gap_1p5()
+                .when(!centered_row, |this| this.child(icon_container()))
+                .when(self.archived, |this| {
+                    this.child(
+                        Icon::new(IconName::Archive)
+                            .size(IconSize::XSmall)
+                            .color(Color::Custom(cx.theme().colors().icon_muted.opacity(0.5))),
                     )
-                    .when_some(self.title_trailing, |this, trailing| {
-                        this.child(h_flex().flex_none().gap_1().child(trailing))
-                    })
-                    .when(
-                        row_edge_fade(self.is_truncated, opaque_window, has_trailing),
-                        |this| this.children(gradient_overlay),
-                    )
-                    .when(self.hovered, |this| {
-                        this.when_some(self.action_slot, |this, slot| {
-                            this.child(
-                                h_flex()
-                                    .relative()
-                                    // The slot sits after the trailing row, so its fade
-                                    // would wash the chips out; skip it then.
-                                    .when(hover_fade(opaque_window, has_trailing), |this| {
-                                        this.child(
-                                            GradientFade::new(base_bg, hover_bg, active_bg)
-                                                .width(px(120.0))
-                                                .right(px(8.))
-                                                .gradient_stop(0.90)
-                                                .group_name("thread-item"),
-                                        )
-                                    })
-                                    .child(
-                                        h_flex()
-                                            .pr_1p5()
-                                            .child(slot)
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation()
-                                            }),
-                                    ),
-                            )
-                        })
-                    }),
-            )
-            .when(has_metadata, |this| {
-                this.child(
-                    h_flex()
-                        .gap_1p5()
-                        .child(icon_container()) // Icon Spacing
-                        .when(self.archived, |this| {
-                            this.child(
-                                Icon::new(IconName::Archive).size(IconSize::XSmall).color(
-                                    Color::Custom(cx.theme().colors().icon_muted.opacity(0.5)),
-                                ),
-                            )
+                })
+                .when(
+                    has_project_name || has_project_paths || has_worktree,
+                    |this| {
+                        this.when_some(self.project_name, |this, name| {
+                            this.child(Label::new(name).size(LabelSize::Small).color(Color::Muted))
                         })
                         .when(
-                            has_project_name || has_project_paths || has_worktree,
-                            |this| {
-                                this.when_some(self.project_name, |this, name| {
-                                    this.child(
-                                        Label::new(name).size(LabelSize::Small).color(Color::Muted),
-                                    )
-                                })
-                                .when(
-                                    has_project_name && (has_project_paths || has_worktree),
-                                    |this| this.child(dot_separator()),
-                                )
-                                .when_some(project_paths, |this, paths| {
-                                    this.child(
-                                        Label::new(paths)
-                                            .size(LabelSize::Small)
-                                            .color(Color::Muted),
-                                    )
-                                })
-                                .when(has_project_paths && has_worktree, |this| {
-                                    this.child(dot_separator())
-                                })
-                                .children(
-                                    linked_worktrees.into_iter().map(|wt| {
-                                        let worktree_label = wt.worktree_name.clone().map(|name| {
-                                            if wt.highlight_positions.is_empty() {
-                                                Label::new(name)
-                                                    .size(LabelSize::Small)
-                                                    .color(Color::Muted)
-                                                    .truncate()
-                                                    .into_any_element()
-                                            } else {
-                                                HighlightedLabel::new(
-                                                    name,
-                                                    wt.highlight_positions.clone(),
-                                                )
-                                                .size(LabelSize::Small)
-                                                .color(Color::Muted)
-                                                .truncate()
-                                                .into_any_element()
-                                            }
-                                        });
-
-                                        // When only the branch is shown, lead with a branch icon;
-                                        // otherwise keep the worktree icon (which "covers" both the
-                                        // worktree and any accompanying branch).
-                                        let chip_icon = if wt.worktree_name.is_none()
-                                            && wt.branch_name.is_some()
-                                        {
-                                            IconName::GitBranch
-                                        } else {
-                                            IconName::GitWorktree
-                                        };
-
-                                        let branch_label = wt.branch_name.map(|branch| {
-                                            Label::new(branch)
-                                                .size(LabelSize::Small)
-                                                .color(Color::Muted)
-                                                .truncate()
-                                                .into_any_element()
-                                        });
-
-                                        let show_separator =
-                                            worktree_label.is_some() && branch_label.is_some();
-
-                                        h_flex()
-                                            .min_w_0()
-                                            .gap_0p5()
-                                            .child(
-                                                Icon::new(chip_icon)
-                                                    .size(IconSize::XSmall)
-                                                    .color(Color::Muted),
-                                            )
-                                            .when_some(worktree_label, |this, label| {
-                                                this.child(label)
-                                            })
-                                            .when(show_separator, |this| {
-                                                this.child(
-                                                    Label::new("/")
-                                                        .size(LabelSize::Small)
-                                                        .color(separator_color)
-                                                        .flex_shrink_0(),
-                                                )
-                                            })
-                                            .when_some(branch_label, |this, label| {
-                                                this.child(label)
-                                            })
-                                    }),
-                                )
-                            },
-                        )
-                        .when(
-                            (has_project_name || has_project_paths || has_worktree)
-                                && (has_diff_stats || has_timestamp),
+                            has_project_name && (has_project_paths || has_worktree),
                             |this| this.child(dot_separator()),
                         )
-                        .when(has_diff_stats, |this| {
-                            this.child(DiffStat::new(diff_stat_id, added_count, removed_count))
+                        .when_some(project_paths, |this, paths| {
+                            this.child(Label::new(paths).size(LabelSize::Small).color(Color::Muted))
                         })
-                        .when(has_diff_stats && has_timestamp, |this| {
+                        .when(has_project_paths && has_worktree, |this| {
                             this.child(dot_separator())
                         })
-                        .when(has_timestamp, |this| {
-                            this.child(
-                                Label::new(timestamp.clone())
+                        .children(linked_worktrees.into_iter().map(|wt| {
+                            let worktree_label = wt.worktree_name.clone().map(|name| {
+                                if wt.highlight_positions.is_empty() {
+                                    Label::new(name)
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted)
+                                        .truncate()
+                                        .into_any_element()
+                                } else {
+                                    HighlightedLabel::new(name, wt.highlight_positions.clone())
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted)
+                                        .truncate()
+                                        .into_any_element()
+                                }
+                            });
+
+                            // When only the branch is shown, lead with a branch icon;
+                            // otherwise keep the worktree icon (which "covers" both the
+                            // worktree and any accompanying branch).
+                            let chip_icon =
+                                if wt.worktree_name.is_none() && wt.branch_name.is_some() {
+                                    IconName::GitBranch
+                                } else {
+                                    IconName::GitWorktree
+                                };
+
+                            let branch_label = wt.branch_name.map(|branch| {
+                                Label::new(branch)
                                     .size(LabelSize::Small)
-                                    .color(Color::Muted),
-                            )
-                        }),
+                                    .color(Color::Muted)
+                                    .truncate()
+                                    .into_any_element()
+                            });
+
+                            let show_separator = worktree_label.is_some() && branch_label.is_some();
+
+                            h_flex()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    Icon::new(chip_icon)
+                                        .size(IconSize::XSmall)
+                                        .color(Color::Muted),
+                                )
+                                .when_some(worktree_label, |this, label| this.child(label))
+                                .when(show_separator, |this| {
+                                    this.child(
+                                        Label::new("/")
+                                            .size(LabelSize::Small)
+                                            .color(separator_color)
+                                            .flex_shrink_0(),
+                                    )
+                                })
+                                .when_some(branch_label, |this, label| this.child(label))
+                        }))
+                    },
                 )
-            })
+                .when(
+                    (has_project_name || has_project_paths || has_worktree)
+                        && (has_diff_stats || has_timestamp),
+                    |this| this.child(dot_separator()),
+                )
+                .when(has_diff_stats, |this| {
+                    this.child(DiffStat::new(diff_stat_id, added_count, removed_count))
+                })
+                .when(has_diff_stats && has_timestamp, |this| {
+                    this.child(dot_separator())
+                })
+                .when(has_timestamp, |this| {
+                    this.child(
+                        Label::new(timestamp.clone())
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                })
+                .into_any_element()
+        });
+
+        let shell =
+            if centered_row {
+                // CPZed: one centered axis for the leading icon, the content block
+                // (title + metadata), the chips and the action slot, so they share a
+                // vertical center on one- and two-line rows. Nothing fades under
+                // the chips: the title truncates with an ellipsis before them.
+                let trailing = self.title_trailing;
+                let action = self.action_slot.filter(|_| self.hovered);
+                shell.child(
+                    h_flex()
+                        .min_w_0()
+                        .w_full()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex_none()
+                                .debug_selector(|| "thread-item-icon".to_owned())
+                                .child(icon),
+                        )
+                        .child(
+                            v_flex()
+                                .id("content")
+                                .min_w(px(MIN_TITLE_WIDTH))
+                                .flex_1()
+                                .child(
+                                    h_flex()
+                                        .min_w_0()
+                                        .h_6()
+                                        .items_center()
+                                        .debug_selector(|| "thread-item-title-row".to_owned())
+                                        .child(title_label),
+                                )
+                                .children(metadata_row),
+                        )
+                        .children(trailing.map(|trailing| {
+                            h_flex()
+                                .flex_none()
+                                .gap_1()
+                                .debug_selector(|| "thread-item-trailing".to_owned())
+                                .child(trailing)
+                        }))
+                        // Always laid out, so the chips never move on hover.
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .w(px(ACTION_SLOT_WIDTH))
+                                .justify_end()
+                                .children(action.map(|slot| {
+                                    h_flex()
+                                        .pr_1p5()
+                                        .child(slot)
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                })),
+                        ),
+                )
+            } else {
+                shell
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .w_full()
+                            .h_6()
+                            .gap_2()
+                            .justify_between()
+                            .child(
+                                h_flex()
+                                    .id("content")
+                                    .relative()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .gap_1p5()
+                                    .child(icon)
+                                    .child(title_label)
+                                    .children(content_gradient),
+                            )
+                            .when_some(self.title_trailing, |this, trailing| {
+                                this.child(h_flex().flex_none().gap_1().child(trailing))
+                            })
+                            .when(
+                                row_edge_fade(
+                                    self.is_truncated && !centered_row,
+                                    opaque_window,
+                                    has_trailing,
+                                ),
+                                |this| this.children(gradient_overlay),
+                            )
+                            .when(self.hovered, |this| {
+                                this.when_some(self.action_slot, |this, slot| {
+                                    this.child(
+                                        h_flex()
+                                            .relative()
+                                            // The slot sits after the trailing row, so its fade
+                                            // would wash the chips out; skip it then.
+                                            .when(hover_fade(opaque_window, has_trailing), |this| {
+                                                this.child(
+                                                    GradientFade::new(base_bg, hover_bg, active_bg)
+                                                        .width(px(120.0))
+                                                        .right(px(8.))
+                                                        .gradient_stop(0.90)
+                                                        .group_name("thread-item"),
+                                                )
+                                            })
+                                            .child(
+                                                h_flex().pr_1p5().child(slot).on_mouse_down(
+                                                    MouseButton::Left,
+                                                    |_, _, cx| cx.stop_propagation(),
+                                                ),
+                                            ),
+                                    )
+                                })
+                            }),
+                    )
+                    .children(metadata_row)
+            };
+        shell
             .when(show_tooltip, |this| {
                 let status = self.status;
                 this.tooltip(Tooltip::element(move |_, _| match status {
@@ -1117,6 +1189,131 @@ mod tests {
                 ),
             )
         }
+    }
+
+    struct CenteredRowView {
+        width: f32,
+        hovered: bool,
+        two_line: bool,
+    }
+
+    impl Render for CenteredRowView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let item = ThreadItem::new(
+                "centered",
+                "a-rather-long-thread-title-that-cannot-possibly-fit-beside-the-chips",
+            )
+            .centered_row(true)
+            .icon(IconName::Terminal)
+            .title_trailing(
+                h_flex()
+                    .gap_1()
+                    .child(Label::new("sonnet"))
+                    .child(Label::new("bg")),
+            )
+            .hovered(self.hovered)
+            .action_slot(IconButton::new("close", IconName::Close).icon_size(IconSize::Small));
+            let item = if self.two_line {
+                item.project_name("project")
+            } else {
+                item
+            };
+            div()
+                .size_full()
+                .p(px(20.))
+                .child(div().w(px(self.width)).child(item))
+        }
+    }
+
+    fn row_bounds(
+        width: f32,
+        hovered: bool,
+        two_line: bool,
+        cx: &mut TestAppContext,
+    ) -> (Bounds<Pixels>, Bounds<Pixels>, Bounds<Pixels>) {
+        let (_view, cx) = cx.add_window_view(|_, _| CenteredRowView {
+            width,
+            hovered,
+            two_line,
+        });
+        cx.run_until_parked();
+        let mut get = |name: &'static str| {
+            cx.debug_bounds(name)
+                .unwrap_or_else(|| panic!("{name} bounds at width {width}"))
+        };
+        (
+            get("thread-item-icon"),
+            get("thread-item-title-row"),
+            get("thread-item-trailing"),
+        )
+    }
+
+    use gpui::{Bounds, Pixels};
+
+    fn init_theme(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+    }
+
+    #[gpui::test]
+    fn chips_keep_their_x_position_on_hover_at_every_width(cx: &mut TestAppContext) {
+        init_theme(cx);
+        for width in [140., 200., 260., 400.] {
+            let (_, _, rest) = row_bounds(width, false, false, cx);
+            let (_, _, hovered) = row_bounds(width, true, false, cx);
+            assert_eq!(
+                rest.left(),
+                hovered.left(),
+                "chips moved on hover at {width}"
+            );
+            assert_eq!(rest.size.width, hovered.size.width);
+        }
+    }
+
+    #[gpui::test]
+    fn title_ends_before_the_chips_and_chips_keep_their_width(cx: &mut TestAppContext) {
+        init_theme(cx);
+        let mut chip_width = None;
+        for width in [140., 200., 260., 400.] {
+            for hovered in [false, true] {
+                let (_, title, trailing) = row_bounds(width, hovered, false, cx);
+                assert!(
+                    title.right() <= trailing.left(),
+                    "title overlaps chips at {width} hovered={hovered}: {title:?} {trailing:?}"
+                );
+                assert!(
+                    title.size.width >= px(MIN_TITLE_WIDTH),
+                    "title below its minimum at {width}"
+                );
+                // The chips never shrink: same width at every row width.
+                let expected = *chip_width.get_or_insert(trailing.size.width);
+                assert_eq!(trailing.size.width, expected, "chips shrank at {width}");
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn icon_and_chips_share_the_rows_vertical_center(cx: &mut TestAppContext) {
+        init_theme(cx);
+        for two_line in [false, true] {
+            let (icon, title, trailing) = row_bounds(300., false, two_line, cx);
+            let tolerance = px(0.5);
+            assert!(
+                (icon.center().y - trailing.center().y).abs() <= tolerance,
+                "two_line={two_line}: icon {icon:?} chips {trailing:?}"
+            );
+            if two_line {
+                // Centered on the full height, so below the title line's own center.
+                assert!(icon.center().y > title.center().y);
+            }
+        }
+        // Same row height with and without hover.
+        let one = row_bounds(300., false, false, cx).2;
+        let hovered = row_bounds(300., true, false, cx).2;
+        assert_eq!(one.size.height, hovered.size.height);
     }
 
     fn painted_backgrounds(cx: &mut VisualTestContext) -> Vec<Background> {
