@@ -604,123 +604,130 @@ impl RenderOnce for ThreadItem {
                 .into_any_element()
         });
 
-        let shell =
-            if centered_row {
-                // CPZed: one centered axis for the leading icon, the content block
-                // (title + metadata), the chips and the action slot, so they share a
-                // vertical center on one- and two-line rows. Nothing fades under
-                // the chips: the title truncates with an ellipsis before them.
-                let trailing = self.title_trailing;
-                let action = self.action_slot.filter(|_| self.hovered);
-                shell.child(
+        let shell = if centered_row {
+            // CPZed: one centered axis for the leading icon, the content block
+            // (title + metadata), the chips and the action slot, so they share a
+            // vertical center on one- and two-line rows. Nothing fades under
+            // the chips: the title truncates with an ellipsis before them.
+            let trailing = self.title_trailing;
+            let action = self.action_slot.filter(|_| self.hovered);
+            shell.child(
+                h_flex()
+                    .min_w_0()
+                    .w_full()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex_none()
+                            .debug_selector(|| "thread-item-icon".to_owned())
+                            .child(icon),
+                    )
+                    .child(
+                        v_flex()
+                            .id("content")
+                            .min_w(px(MIN_TITLE_WIDTH))
+                            .flex_1()
+                            .child(
+                                h_flex()
+                                    .min_w_0()
+                                    .h_6()
+                                    .items_center()
+                                    .debug_selector(|| "thread-item-title-row".to_owned())
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .debug_selector(|| "thread-item-title-text".to_owned())
+                                            .child(title_label),
+                                    ),
+                            )
+                            .children(metadata_row),
+                    )
+                    .children(trailing.map(|trailing| {
+                        h_flex()
+                            .flex_none()
+                            .gap_1()
+                            .debug_selector(|| "thread-item-trailing".to_owned())
+                            .child(trailing)
+                    }))
+                    // Always laid out, so the chips never move on hover.
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .w(px(ACTION_SLOT_WIDTH))
+                            .justify_end()
+                            .children(action.map(|slot| {
+                                h_flex()
+                                    .pr_1p5()
+                                    .child(slot)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                            })),
+                    ),
+            )
+        } else {
+            shell
+                .child(
                     h_flex()
                         .min_w_0()
                         .w_full()
-                        .items_center()
-                        .gap_1p5()
+                        .h_6()
+                        .gap_2()
+                        .justify_between()
                         .child(
-                            div()
-                                .flex_none()
-                                .debug_selector(|| "thread-item-icon".to_owned())
-                                .child(icon),
-                        )
-                        .child(
-                            v_flex()
+                            h_flex()
                                 .id("content")
-                                .min_w(px(MIN_TITLE_WIDTH))
+                                .relative()
+                                .min_w_0()
                                 .flex_1()
-                                .child(
-                                    h_flex()
-                                        .min_w_0()
-                                        .h_6()
-                                        .items_center()
-                                        .debug_selector(|| "thread-item-title-row".to_owned())
-                                        .child(title_label),
-                                )
-                                .children(metadata_row),
+                                .gap_1p5()
+                                .child(icon)
+                                .child(title_label)
+                                .children(content_gradient),
                         )
-                        .children(trailing.map(|trailing| {
-                            h_flex()
-                                .flex_none()
-                                .gap_1()
-                                .debug_selector(|| "thread-item-trailing".to_owned())
-                                .child(trailing)
-                        }))
-                        // Always laid out, so the chips never move on hover.
-                        .child(
-                            h_flex()
-                                .flex_none()
-                                .w(px(ACTION_SLOT_WIDTH))
-                                .justify_end()
-                                .children(action.map(|slot| {
+                        .when_some(self.title_trailing, |this, trailing| {
+                            this.child(h_flex().flex_none().gap_1().child(trailing))
+                        })
+                        .when(
+                            row_edge_fade(
+                                self.is_truncated && !centered_row,
+                                opaque_window,
+                                has_trailing,
+                            ),
+                            |this| this.children(gradient_overlay),
+                        )
+                        .when(self.hovered, |this| {
+                            this.when_some(self.action_slot, |this, slot| {
+                                this.child(
                                     h_flex()
-                                        .pr_1p5()
-                                        .child(slot)
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation()
+                                        .relative()
+                                        // The slot sits after the trailing row, so its fade
+                                        // would wash the chips out; skip it then.
+                                        .when(hover_fade(opaque_window, has_trailing), |this| {
+                                            this.child(
+                                                GradientFade::new(base_bg, hover_bg, active_bg)
+                                                    .width(px(120.0))
+                                                    .right(px(8.))
+                                                    .gradient_stop(0.90)
+                                                    .group_name("thread-item"),
+                                            )
                                         })
-                                })),
-                        ),
-                )
-            } else {
-                shell
-                    .child(
-                        h_flex()
-                            .min_w_0()
-                            .w_full()
-                            .h_6()
-                            .gap_2()
-                            .justify_between()
-                            .child(
-                                h_flex()
-                                    .id("content")
-                                    .relative()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .gap_1p5()
-                                    .child(icon)
-                                    .child(title_label)
-                                    .children(content_gradient),
-                            )
-                            .when_some(self.title_trailing, |this, trailing| {
-                                this.child(h_flex().flex_none().gap_1().child(trailing))
+                                        .child(
+                                            h_flex()
+                                                .pr_1p5()
+                                                .child(slot)
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                }),
+                                        ),
+                                )
                             })
-                            .when(
-                                row_edge_fade(
-                                    self.is_truncated && !centered_row,
-                                    opaque_window,
-                                    has_trailing,
-                                ),
-                                |this| this.children(gradient_overlay),
-                            )
-                            .when(self.hovered, |this| {
-                                this.when_some(self.action_slot, |this, slot| {
-                                    this.child(
-                                        h_flex()
-                                            .relative()
-                                            // The slot sits after the trailing row, so its fade
-                                            // would wash the chips out; skip it then.
-                                            .when(hover_fade(opaque_window, has_trailing), |this| {
-                                                this.child(
-                                                    GradientFade::new(base_bg, hover_bg, active_bg)
-                                                        .width(px(120.0))
-                                                        .right(px(8.))
-                                                        .gradient_stop(0.90)
-                                                        .group_name("thread-item"),
-                                                )
-                                            })
-                                            .child(
-                                                h_flex().pr_1p5().child(slot).on_mouse_down(
-                                                    MouseButton::Left,
-                                                    |_, _, cx| cx.stop_propagation(),
-                                                ),
-                                            ),
-                                    )
-                                })
-                            }),
-                    )
-                    .children(metadata_row)
-            };
+                        }),
+                )
+                .children(metadata_row)
+        };
         shell
             .when(show_tooltip, |this| {
                 let status = self.status;
@@ -1218,19 +1225,21 @@ mod tests {
             } else {
                 item
             };
-            div()
-                .size_full()
-                .p(px(20.))
-                .child(div().w(px(self.width)).child(item))
+            div().size_full().p(px(20.)).child(
+                // Mirrors `wrap_hierarchy_row`: chevron + flex-1 row in an h_flex.
+                h_flex()
+                    .w(px(self.width))
+                    .child(
+                        div()
+                            .debug_selector(|| "thread-item-chevron".to_owned())
+                            .child(IconButton::new("chevron", IconName::ChevronDown)),
+                    )
+                    .child(div().flex_1().min_w_0().child(item)),
+            )
         }
     }
 
-    fn row_bounds(
-        width: f32,
-        hovered: bool,
-        two_line: bool,
-        cx: &mut TestAppContext,
-    ) -> (Bounds<Pixels>, Bounds<Pixels>, Bounds<Pixels>) {
+    fn row_bounds(width: f32, hovered: bool, two_line: bool, cx: &mut TestAppContext) -> RowBounds {
         let (_view, cx) = cx.add_window_view(|_, _| CenteredRowView {
             width,
             hovered,
@@ -1241,11 +1250,21 @@ mod tests {
             cx.debug_bounds(name)
                 .unwrap_or_else(|| panic!("{name} bounds at width {width}"))
         };
-        (
-            get("thread-item-icon"),
-            get("thread-item-title-row"),
-            get("thread-item-trailing"),
-        )
+        RowBounds {
+            icon: get("thread-item-icon"),
+            title: get("thread-item-title-row"),
+            title_text: get("thread-item-title-text"),
+            trailing: get("thread-item-trailing"),
+            chevron: get("thread-item-chevron"),
+        }
+    }
+
+    struct RowBounds {
+        icon: Bounds<Pixels>,
+        title: Bounds<Pixels>,
+        title_text: Bounds<Pixels>,
+        trailing: Bounds<Pixels>,
+        chevron: Bounds<Pixels>,
     }
 
     use gpui::{Bounds, Pixels};
@@ -1262,8 +1281,8 @@ mod tests {
     fn chips_keep_their_x_position_on_hover_at_every_width(cx: &mut TestAppContext) {
         init_theme(cx);
         for width in [140., 200., 260., 400.] {
-            let (_, _, rest) = row_bounds(width, false, false, cx);
-            let (_, _, hovered) = row_bounds(width, true, false, cx);
+            let rest = row_bounds(width, false, false, cx).trailing;
+            let hovered = row_bounds(width, true, false, cx).trailing;
             assert_eq!(
                 rest.left(),
                 hovered.left(),
@@ -1274,23 +1293,35 @@ mod tests {
     }
 
     #[gpui::test]
-    fn title_ends_before_the_chips_and_chips_keep_their_width(cx: &mut TestAppContext) {
+    fn title_is_ellipsized_before_the_chips_and_chips_keep_their_width(cx: &mut TestAppContext) {
         init_theme(cx);
+        // A very wide row shows the title's natural (untruncated) width.
+        let natural = row_bounds(2000., false, false, cx).title_text.size.width;
         let mut chip_width = None;
         for width in [140., 200., 260., 400.] {
             for hovered in [false, true] {
-                let (_, title, trailing) = row_bounds(width, hovered, false, cx);
+                let row = row_bounds(width, hovered, false, cx);
+                // The title text box ends before the chips, never under them.
                 assert!(
-                    title.right() <= trailing.left(),
-                    "title overlaps chips at {width} hovered={hovered}: {title:?} {trailing:?}"
+                    row.title_text.right() <= row.trailing.left(),
+                    "title text overlaps chips at {width} hovered={hovered}: {:?} {:?}",
+                    row.title_text,
+                    row.trailing
                 );
+                // It is clipped (the ellipsis case): narrower than the full title.
                 assert!(
-                    title.size.width >= px(MIN_TITLE_WIDTH),
+                    row.title_text.size.width < natural,
+                    "title not truncated at {width}: {:?} vs natural {natural:?}",
+                    row.title_text
+                );
+                // The narrowest width still shows a few characters.
+                assert!(
+                    row.title_text.size.width >= px(MIN_TITLE_WIDTH),
                     "title below its minimum at {width}"
                 );
                 // The chips never shrink: same width at every row width.
-                let expected = *chip_width.get_or_insert(trailing.size.width);
-                assert_eq!(trailing.size.width, expected, "chips shrank at {width}");
+                let expected = *chip_width.get_or_insert(row.trailing.size.width);
+                assert_eq!(row.trailing.size.width, expected, "chips shrank at {width}");
             }
         }
     }
@@ -1299,11 +1330,22 @@ mod tests {
     fn icon_and_chips_share_the_rows_vertical_center(cx: &mut TestAppContext) {
         init_theme(cx);
         for two_line in [false, true] {
-            let (icon, title, trailing) = row_bounds(300., false, two_line, cx);
+            let RowBounds {
+                icon,
+                title,
+                trailing,
+                chevron,
+                ..
+            } = row_bounds(300., false, two_line, cx);
             let tolerance = px(0.5);
             assert!(
                 (icon.center().y - trailing.center().y).abs() <= tolerance,
                 "two_line={two_line}: icon {icon:?} chips {trailing:?}"
+            );
+            // The expand chevron shares the axis with the icon on every row.
+            assert!(
+                (chevron.center().y - icon.center().y).abs() <= tolerance,
+                "two_line={two_line}: chevron {chevron:?} icon {icon:?}"
             );
             if two_line {
                 // Centered on the full height, so below the title line's own center.
@@ -1311,8 +1353,8 @@ mod tests {
             }
         }
         // Same row height with and without hover.
-        let one = row_bounds(300., false, false, cx).2;
-        let hovered = row_bounds(300., true, false, cx).2;
+        let one = row_bounds(300., false, false, cx).trailing;
+        let hovered = row_bounds(300., true, false, cx).trailing;
         assert_eq!(one.size.height, hovered.size.height);
     }
 

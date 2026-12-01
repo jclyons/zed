@@ -270,9 +270,10 @@ const STALE_PREFIX: &str = "[stale] ";
 
 /// The title of a terminal row. A detached thread (its `claude attach` session
 /// is no longer running) shows the default new-terminal title, not the session
-/// name or attach command it kept; a stale marker is preserved.
-fn terminal_row_title(title: SharedString, detached: bool) -> SharedString {
-    if !detached {
+/// name or attach command it kept; a stale marker is preserved. A title the
+/// user set themselves is always kept.
+fn terminal_row_title(title: SharedString, has_custom_title: bool, detached: bool) -> SharedString {
+    if !detached || has_custom_title {
         return title;
     }
     let stale = title.starts_with(STALE_PREFIX);
@@ -6909,9 +6910,13 @@ impl Sidebar {
         let detached = TerminalAttention::try_global(cx)
             .and_then(|attention| attention.read(cx).thread(&terminal_key_for_state))
             .is_some_and(|attention| !attention.attached);
-        let display_title = terminal_row_title(terminal.metadata.display_title(), detached);
+        let display_title = terminal_row_title(
+            terminal.metadata.display_title(),
+            terminal.metadata.custom_title.is_some(),
+            detached,
+        );
         // Search positions index the real title, which a detached row replaces.
-        let highlight_source = if detached {
+        let highlight_source = if detached && terminal.metadata.custom_title.is_none() {
             Vec::new()
         } else {
             terminal.highlight_positions.clone()
@@ -8796,19 +8801,27 @@ mod terminal_row_title_tests {
         assert_eq!(DEFAULT_TERMINAL_TITLE, "Terminal");
         for kept in ["✳ cpzed-reviewer", "claude attach abc123", "cpzed-manager"] {
             assert_eq!(
-                terminal_row_title(kept.into(), true).as_ref(),
+                terminal_row_title(kept.into(), false, true).as_ref(),
                 "Terminal",
                 "{kept}"
             );
             // Live (or unknown) threads keep their name.
-            assert_eq!(terminal_row_title(kept.into(), false).as_ref(), kept);
+            assert_eq!(terminal_row_title(kept.into(), false, false).as_ref(), kept);
         }
+    }
+
+    #[test]
+    fn detached_rows_keep_a_user_set_custom_title() {
+        assert_eq!(
+            terminal_row_title("My build box".into(), true, true).as_ref(),
+            "My build box"
+        );
     }
 
     #[test]
     fn detached_stale_rows_keep_their_stale_marker() {
         assert_eq!(
-            terminal_row_title("[stale] ✳ cpzed-reviewer".into(), true).as_ref(),
+            terminal_row_title("[stale] ✳ cpzed-reviewer".into(), false, true).as_ref(),
             "[stale] Terminal"
         );
     }
