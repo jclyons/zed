@@ -40,7 +40,14 @@ ckm() { # name haystack needle
 }
 want() { [[ -z "$PAT" || "$1" == *$PAT* ]]; }
 
-real_snapshot() { { ls -1 /Applications | grep -i zed; ls -1 "$HOME/Library/Application Support" | grep -i zed; ls -1 "$HOME/Library/Application Support/Zed" 2>/dev/null; ls -1 "$HOME/Library/Application Support/CPZed" 2>/dev/null; } | md5; }
+# Names only, and only what a test escape could add. A REAL concurrent deploy legitimately creates/removes its own
+# bookkeeping under the real CPZed home (deploy.lock/pid, tmp, logs, notifications, state, ring, backup, stock, zed-cli),
+# so those names are excluded; every other entry, and any entry naming this run's temp dir, still fails the check.
+real_snapshot() {
+  local base=$(basename "$T") as="$HOME/Library/Application Support"
+  { ls -1 /Applications | grep -i zed; ls -1 "$as" | grep -i zed; ls -1 "$as/Zed" 2>/dev/null
+    ls -1 "$as/CPZed" 2>/dev/null | grep -Ev '^(deploy\.lock(\.flock)?|deploy\.pid|tmp|logs|notifications\.jsonl|state\.json(\.flock)?|ring|backup|stock|zed-cli)$'
+    { ls -1a /Applications; ls -1a "$as"; } | grep -F "$base"; } | md5; }
 REAL_BEFORE=$(real_snapshot)
 
 # ------------------------------------------------------------- fixtures ----
@@ -505,12 +512,17 @@ sc_interval_run() {
 }
 sc_ditto_wait() { # marker-driven: the archiver blocks on a marker; NO quit while it runs; quit only after it exited
   newenv ditto; install_prev; mkpr 1
+  printf '#!/bin/sh\necho call >> "$CPZED_TEST_PREFIX/hid.calls"\necho 99999\n' > "$E/bin/hid"; chmod +x "$E/bin/hid"; export CPZED_HID_IDLE_CMD="$E/bin/hid"
   local d dp; d=$(fake_tool ditto "while [ ! -e $E/archiver.release ]; do sleep 0.2; done; date +%s > $E/ditto.end")
-  start_app "$E/apps/CPZed.app"; sre_on
+  start_app "$E/apps/CPZed.app"; sre_on; touch "$E/hid.calls"
   ( "$d" -c -k --keepParent "$E/apps/CPZed.app" "$E/out.zip" >/dev/null 2>&1 & ); poll 20 pgrep -f "$E/fake/ditto/ditto"
   CPZED_DITTO_WAIT_S=120 "$D/deploy" run >"$E/dep.out" 2>&1 & dp=$!
   poll 90 grep -q '\[restarting\]' "$E/notify.log"
-  sleep 8                                  # an unguarded deploy quits within ~2 s of this notice
+  local n0; n0=$(wc -l < "$E/hid.calls")
+  poll 120 eval '[ "$(wc -l < "$E/hid.calls")" -gt "'"$n0"'" ]'   # event, not time: the pre-quit gate check ran, so the deploy is at the archiver guard
+  # Unguarded, only the immediate re-check separates this point from the quit: wait for it with a bound generous even
+  # under load. Guarded, no quit ever comes while the archiver blocks on its marker.
+  poll 25 test -e "$E/quit.log"
   ck ditto-no-quit-while-archiver-runs "$([[ -e $E/quit.log ]] && echo quit || echo none)" none
   touch "$E/archiver.release"; wait "$dp"; local rc=$?; sre_off
   ck ditto-deploy-ok "$rc" 0
@@ -522,10 +534,10 @@ sc_first_swap() {
   # confirm path: stock quit, pause, user removes stock + confirms, then install + health
   newenv fsok; mkstock; mkpr 1; mkdir -p "$E/shim"; printf '#!/bin/sh\necho "$@" >> "%s/sudo.log"\nexit 1\n' "$E" > "$E/shim/sudo"; chmod +x "$E/shim/sudo"
   mkapp "$E/apps/Zed.app" 0 "$(printf '%040d' 77)" "$E/stock-build.json"; start_app "$E/apps/Zed.app"; sre_on
-  ( for _ in $(seq 1 150); do grep -q '\[first-swap\]' "$E/notify.log" 2>/dev/null && break; sleep 0.2; done
+  ( for _ in $(seq 1 3000); do grep -q '\[first-swap\]' "$E/notify.log" 2>/dev/null && break; sleep 0.2; done
     echo "$([[ -z "$(port_up)" && -d $E/apps/Zed.app && ! -d $E/apps/CPZed.app ]] && echo y)" > "$E/paused"
     rm -rf "$E/apps/Zed.app"; touch "$E/home/first-swap-confirm" ) &
-  PATH="$E/shim:$PATH" dep run --first-swap; sre_off
+  PATH="$E/shim:$PATH" CPZED_FIRST_SWAP_WAIT_S=120 dep run --first-swap; sre_off   # returns the moment the marker exists; the bound only absorbs load
   ck firstswap-paused-with-stock-quit "$(cat "$E/paused")" y
   ck firstswap-rc "$RC" 0; ck firstswap-installed "$(sha_of "$E/apps/CPZed.app")" "$COMMIT"
   ckm firstswap-prints-sudo-rm "$OUT" "sudo rm -rf \"$E/apps/Zed.app\""
@@ -540,13 +552,13 @@ sc_first_swap() {
   ck firstswap-timeout-stock-relaunched "$(port_up | wc -l | tr -d ' ')" 1; kill_dummy
   # confirm marker but stock still present => abort
   newenv fsstill; mkstock; mkpr 1; mkapp "$E/apps/Zed.app" 0 "$(printf '%040d' 77)" "$E/stock-build.json"; start_app "$E/apps/Zed.app"; sre_on
-  ( for _ in $(seq 1 150); do grep -q '\[first-swap\]' "$E/notify.log" 2>/dev/null && break; sleep 0.2; done
-    touch "$E/home/first-swap-confirm" ) & dep run --first-swap; sre_off
+  ( for _ in $(seq 1 3000); do grep -q '\[first-swap\]' "$E/notify.log" 2>/dev/null && break; sleep 0.2; done
+    touch "$E/home/first-swap-confirm" ) & CPZED_FIRST_SWAP_WAIT_S=120 dep run --first-swap; sre_off
   ck firstswap-stock-still-present-aborts "$RC" 30; ck firstswap-stock-present-hold "$([[ -e $E/home/hold ]] && echo y)" y
   ck firstswap-stock-present-nothing-installed "$([[ -e $E/apps/CPZed.app ]] && echo y || echo n)" n; kill_dummy
   # stock removed but the user never confirmed: must NOT proceed (the marker is the user's go)
   newenv fsnomark; mkstock; mkpr 1; mkapp "$E/apps/Zed.app" 0 "$(printf '%040d' 77)" "$E/stock-build.json"; start_app "$E/apps/Zed.app"; sre_on
-  ( for _ in $(seq 1 150); do grep -q '\[first-swap\]' "$E/notify.log" 2>/dev/null && break; sleep 0.2; done; rm -rf "$E/apps/Zed.app" ) & CPZED_FIRST_SWAP_WAIT_S=8 dep run --first-swap; sre_off
+  ( for _ in $(seq 1 3000); do grep -q '\[first-swap\]' "$E/notify.log" 2>/dev/null && break; sleep 0.2; done; rm -rf "$E/apps/Zed.app" ) & CPZED_FIRST_SWAP_WAIT_S=8 dep run --first-swap; sre_off
   ck firstswap-no-marker-aborts "$RC" 30; ck firstswap-no-marker-nothing-installed "$([[ -e $E/apps/CPZed.app ]] && echo y || echo n)" n; kill_dummy
   # --first-swap refuses when CPZed.app already exists; plain deploy refuses when it is missing
   newenv fsex; install_prev; mkpr 1; dep run --first-swap; ck firstswap-refuses-existing "$RC" 30; ckm firstswap-refuses-existing-msg "$OUT" "already exists"; ck firstswap-refuses-existing-built-nothing "$(cat "$E/bundle.log" 2>/dev/null | wc -l | tr -d ' ')" 0
