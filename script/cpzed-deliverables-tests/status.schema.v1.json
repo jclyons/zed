@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cpzed-deliverables-status-v1",
+  "title": "cpzed-deliverables status --json, schema v1 (append-only: new optional fields may appear)",
+  "type": "object",
+  "required": ["version", "session", "as_of", "stale", "items"],
+  "properties": {
+    "version": {"type": "integer", "enum": [1]},
+    "session": {"type": "string"},
+    "session_id": {"type": "string"},
+    "as_of": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"},
+    "stale": {"type": "boolean"},
+    "items": {"type": "array", "items": {"$ref": "#/$defs/item"}}
+  },
+  "$defs": {
+    "state": {"type": "string", "enum": ["todo", "active", "blocked", "done", "unknown"]},
+    "step": {
+      "type": "object",
+      "required": ["label", "state"],
+      "properties": {"label": {"type": "string"}, "state": {"$ref": "#/$defs/state"}}
+    },
+    "item": {
+      "type": "object",
+      "required": ["kind", "ref", "title", "auto", "url", "progress", "state", "steps", "shared_with", "error"],
+      "properties": {
+        "kind": {"type": "string", "enum": ["pr", "branch"]},
+        "ref": {"type": "string"},
+        "title": {"type": "string"},
+        "auto": {"type": "boolean"},
+        "url": {"type": ["string", "null"]},
+        "progress": {
+          "type": "object",
+          "required": ["done", "total"],
+          "properties": {"done": {"type": "integer", "minimum": 0}, "total": {"type": "integer", "minimum": 0}}
+        },
+        "state": {"$ref": "#/$defs/state"},
+        "steps": {"type": "array", "items": {"$ref": "#/$defs/step"}},
+        "shared_with": {"type": "array", "items": {"type": "string"}},
+        "error": {"type": ["string", "null"]},
+        "detail": {"type": "string"},
+        "ledger": {"type": "object"}
+      }
+    }
+  }
+}

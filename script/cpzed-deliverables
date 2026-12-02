@@ -1,0 +1,623 @@
+#!/usr/bin/env python3
+"""cpzed-deliverables: per-session deliverables manifest + collector (PR and branch kinds).
+
+Design: designs/deliverables-pane.md (sandbox repo), ticket D1. Python 3 stdlib only.
+
+  cpzed-deliverables add pr <repo#n|n> | branch <name> [--title T] [--session NAME] [--session-id ID]
+  cpzed-deliverables rm <ref> [--session NAME]
+  cpzed-deliverables list [--session NAME] [--json]
+  cpzed-deliverables status --session <id|name> --json [--refresh]
+
+Files (all under $CPZED_DELIVERABLES_DIR, default ~/.claude/deliverables):
+  <session>.json   manifest of refs (only writer: this CLI; flock + atomic replace)
+  .cache.json      ref-keyed cache (shared by every session)
+  deployed.json    optional {"commit": sha, "version": str}: the deployed build (for "Released")
+
+Environment (all optional; tests point them at a temp prefix):
+  CPZED_SESSION, CPZED_DEFAULT_REPO (jclyons/zed), CPZED_LEDGER (merge-ledger.json),
+  CPZED_ZED_GIT (bare repo for `zed:` branches), CPZED_BASE_REF (origin/main),
+  CPZED_DELIVERABLES_TTL (120), CPZED_DELIVERABLES_BUDGET (8 seconds of network per status),
+  CPZED_DELIVERABLES_TEST_HOLD_MS (test hook: sleep inside the add critical section).
+"""
+import argparse
+import contextlib
+import datetime
+import fcntl
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+VERSION = 1
+FORCE_FLOOR_S = 30
+RESERVED_SESSIONS = {"deployed", "cache"}  # <name>.json must not collide with deployed.json / .cache.json
+
+
+def home():
+    return os.environ.get("HOME") or os.path.expanduser("~")
+
+
+def ddir():
+    d = os.environ.get("CPZED_DELIVERABLES_DIR") or os.path.join(home(), ".claude", "deliverables")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def default_repo():
+    return os.environ.get("CPZED_DEFAULT_REPO", "jclyons/zed")
+
+
+def zed_git():
+    return os.environ.get("CPZED_ZED_GIT") or os.path.join(home(), "code", "cpzed-sandbox", "zed.git")
+
+
+def ttl():
+    return float(os.environ.get("CPZED_DELIVERABLES_TTL", "120"))
+
+
+def budget():
+    return float(os.environ.get("CPZED_DELIVERABLES_BUDGET", "8"))
+
+
+def iso(t):
+    return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# ---------- locking and atomic json ----------
+
+@contextlib.contextmanager
+def locked(path):
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def read_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_atomic(path, obj):
+    d = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=d)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(obj, f, indent=2, sort_keys=True)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+# ---------- refs ----------
+
+def norm_pr(ref):
+    ref = ref.strip()
+    m = re.fullmatch(r"(?:([\w.-]+/[\w.-]+))?#?(\d+)", ref)
+    if not m:
+        raise SystemExit("bad pr ref %r (want n or owner/repo#n)" % ref)
+    return "%s#%s" % (m.group(1) or default_repo(), m.group(2))
+
+
+def norm_branch(ref):
+    ref = ref.strip()
+    if ":" not in ref:
+        ref = "zed:" + ref
+    return ref
+
+
+def split_branch(ref):
+    prefix, name = ref.split(":", 1)
+    repo = default_repo() if prefix == "zed" else prefix
+    return repo, name
+
+
+def norm_ref(kind, ref):
+    return norm_pr(ref) if kind == "pr" else norm_branch(ref)
+
+
+# ---------- manifests ----------
+
+def session_name(args):
+    name = getattr(args, "session", None) or os.environ.get("CPZED_SESSION")
+    if not name:
+        raise SystemExit("no session: pass --session NAME or set CPZED_SESSION")
+    if not re.fullmatch(r"\w[\w.-]*", name) or name in RESERVED_SESSIONS:
+        raise SystemExit("bad session name %r (reserved: %s)" % (name, ", ".join(sorted(RESERVED_SESSIONS))))
+    return name
+
+
+def manifest_path(name):
+    return os.path.join(ddir(), name + ".json")
+
+
+def lock_path(name):
+    return os.path.join(ddir(), "." + name + ".lock")
+
+
+def load_manifest(name):
+    m = read_json(manifest_path(name), None)
+    if not isinstance(m, dict):
+        m = {"version": VERSION, "session": name, "items": []}
+    m.setdefault("items", [])
+    return m
+
+
+def all_manifests():
+    out = []
+    for fn in sorted(os.listdir(ddir())):
+        if fn.endswith(".json") and not fn.startswith(".") and fn != "deployed.json":
+            m = read_json(os.path.join(ddir(), fn), None)
+            if isinstance(m, dict) and isinstance(m.get("items"), list):
+                m.setdefault("session", fn[:-5])
+                out.append(m)
+    return out
+
+
+def resolve_session(key):
+    if os.path.exists(manifest_path(key)):
+        return key
+    for m in all_manifests():
+        if m.get("session_id") == key:
+            return m["session"]
+    return key
+
+
+def cmd_add(args):
+    name = session_name(args)
+    ref = norm_ref(args.kind, args.ref)
+    with locked(lock_path(name)):
+        m = load_manifest(name)
+        if args.session_id:
+            m["session_id"] = args.session_id
+        if os.environ.get("CPZED_DELIVERABLES_TEST_HOLD_MS"):
+            time.sleep(int(os.environ["CPZED_DELIVERABLES_TEST_HOLD_MS"]) / 1000.0)
+        if not any(i.get("kind") == args.kind and i.get("ref") == ref for i in m["items"]):
+            item = {"kind": args.kind, "ref": ref}
+            if args.title:
+                item["title"] = args.title
+            m["items"].append(item)
+        m["version"] = VERSION
+        m["session"] = name
+        write_atomic(manifest_path(name), m)
+    print("added %s %s to %s" % (args.kind, ref, name))
+
+
+def cmd_rm(args):
+    name = session_name(args)
+    with locked(lock_path(name)):
+        m = load_manifest(name)
+        cands = {args.ref}
+        for k in ("pr", "branch"):
+            with contextlib.suppress(SystemExit):
+                cands.add(norm_ref(k, args.ref))
+        before = len(m["items"])
+        m["items"] = [i for i in m["items"] if i.get("ref") not in cands]
+        write_atomic(manifest_path(name), m)
+    print("removed %d" % (before - len(m["items"])))
+
+
+def cmd_list(args):
+    name = session_name(args)
+    m = load_manifest(name)
+    if args.json:
+        print(json.dumps(m, indent=2, sort_keys=True))
+    else:
+        for i in m["items"]:
+            print("%s\t%s\t%s" % (i["kind"], i["ref"], i.get("title", "")))
+
+
+# ---------- gh (one batched GraphQL query per repo) ----------
+
+FRAGMENT = (
+    "fragment F on PullRequest { number title url state isDraft mergedAt headRefName headRefOid "
+    "mergeCommit { oid } commits(last: 1) { nodes { commit { statusCheckRollup { state "
+    "contexts(first: 100) { nodes { __typename ... on CheckRun { name status conclusion } "
+    "... on StatusContext { context state } } } } } } } }"
+)
+
+
+def build_query(repo, numbers, branches):
+    owner, name = repo.split("/", 1)
+    parts = []
+    for n in numbers:
+        parts.append("pr%d: pullRequest(number: %d) { ...F }" % (n, n))
+    for i, b in enumerate(branches):
+        parts.append(
+            "br%d: pullRequests(headRefName: %s, first: 1, states: [OPEN, MERGED, CLOSED], "
+            "orderBy: {field: CREATED_AT, direction: DESC}) { nodes { ...F } }" % (i, json.dumps(b))
+        )
+    return "query { repository(owner: %s, name: %s) { %s } } %s" % (
+        json.dumps(owner), json.dumps(name), " ".join(parts), FRAGMENT)
+
+
+class Deadline:
+    def __init__(self, seconds):
+        self.end = time.monotonic() + seconds
+
+    def left(self):
+        return self.end - time.monotonic()
+
+
+def run_gh(argv, deadline):
+    left = deadline.left()
+    if left <= 0.2:
+        raise RuntimeError("network budget exhausted")
+    p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         start_new_session=True)
+    try:
+        out, err = p.communicate(timeout=left)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            os.killpg(p.pid, signal.SIGKILL)
+        p.communicate()
+        raise RuntimeError("gh timed out")
+    return p.returncode, out, err
+
+
+def normalize_pr(node):
+    ci = {"total": 0, "ok": 0, "failed": 0}
+    reviewer = tester = False
+    commits = (node.get("commits") or {}).get("nodes") or []
+    rollup = commits[0]["commit"].get("statusCheckRollup") if commits else None
+    for c in ((rollup or {}).get("contexts") or {}).get("nodes") or []:
+        if c.get("__typename") == "StatusContext":
+            ok = c.get("state") == "SUCCESS"
+            if c.get("context") == "reviewer":
+                reviewer = ok
+                continue
+            if c.get("context") == "tester":
+                tester = ok
+                continue
+            ci["total"] += 1
+            ci["ok"] += ok
+            ci["failed"] += c.get("state") in ("FAILURE", "ERROR")
+        else:
+            ci["total"] += 1
+            ok = c.get("conclusion") in ("SUCCESS", "NEUTRAL", "SKIPPED")
+            ci["ok"] += ok
+            ci["failed"] += c.get("conclusion") in ("FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE")
+    return {
+        "number": node["number"], "title": node.get("title") or "", "url": node.get("url") or "",
+        "state": node.get("state"), "isDraft": bool(node.get("isDraft")),
+        "mergeOid": (node.get("mergeCommit") or {}).get("oid"), "headOid": node.get("headRefOid"),
+        "headRef": node.get("headRefName"), "ci": ci, "reviewer": reviewer, "tester": tester,
+    }
+
+
+def fetch_repo(repo, numbers, branches, deadline):
+    """Returns ({number: rec|None}, {branch: rec|None}); raises RuntimeError on failure."""
+    q = build_query(repo, numbers, branches)
+    rc, out, err = run_gh(["gh", "api", "graphql", "-f", "query=" + q], deadline)
+    try:
+        data = json.loads(out)["data"]["repository"]
+    except (ValueError, KeyError, TypeError):
+        raise RuntimeError("gh failed (rc=%s): %s" % (rc, (err or out).strip()[:200]))
+    if data is None:
+        raise RuntimeError("repository %s not found" % repo)
+    prs, brs = {}, {}
+    for n in numbers:
+        node = data.get("pr%d" % n)
+        prs[n] = normalize_pr(node) if node else None
+    for i, b in enumerate(branches):
+        nodes = ((data.get("br%d" % i) or {}).get("nodes")) or []
+        brs[b] = normalize_pr(nodes[0]) if nodes else None
+    return prs, brs
+
+
+# ---------- release / ledger / git ----------
+
+def deployed():
+    d = read_json(os.path.join(ddir(), "deployed.json"), None)
+    return d if isinstance(d, dict) and d.get("commit") else None
+
+
+def is_released(rec):
+    d = deployed()
+    if not d or rec.get("state") != "MERGED" or not rec.get("mergeOid"):
+        return None
+    r = subprocess.run(["git", "-C", zed_git(), "merge-base", "--is-ancestor", rec["mergeOid"], d["commit"]],
+                       capture_output=True, text=True)
+    return d if r.returncode == 0 else None
+
+
+def ledger_entry(pr_number):
+    path = os.environ.get("CPZED_LEDGER") or os.path.join(home(), "code", "cpzed-sandbox", "merge-ledger.json")
+    for e in (read_json(path, {}) or {}).get("prs", []):
+        if e.get("pr") == pr_number:
+            return e
+    return None
+
+
+def git_branch_detail(branch):
+    g = zed_git()
+    base = os.environ.get("CPZED_BASE_REF", "origin/main")
+    pushed = False
+    ref = None
+    for cand in ("refs/remotes/fork/" + branch, "refs/heads/" + branch):
+        if subprocess.run(["git", "-C", g, "rev-parse", "--verify", "-q", cand], capture_output=True).returncode == 0:
+            ref = ref or cand
+            if cand.startswith("refs/remotes/"):
+                pushed = True
+    detail = None
+    if ref:
+        r = subprocess.run(["git", "-C", g, "rev-list", "--left-right", "--count", base + "..." + ref],
+                           capture_output=True, text=True)
+        if r.returncode == 0 and len(r.stdout.split()) == 2:
+            behind, ahead = r.stdout.split()
+            detail = "%s ahead / %s behind %s" % (ahead, behind, base)
+    return pushed, detail
+
+
+# ---------- status ----------
+
+def pr_key(repo, n):
+    return "pr:%s#%d" % (repo, n)
+
+
+def br_key(repo, b):
+    return "br:%s:%s" % (repo, b)
+
+
+def split_pr(ref):
+    repo, n = ref.rsplit("#", 1)
+    return repo, int(n)
+
+
+def frozen(entry):
+    rec = entry.get("rec") if entry else None
+    if not rec:
+        return False
+    if rec.get("state") == "CLOSED":
+        return True
+    return bool(is_released(rec))
+
+
+def pr_steps(rec, ledger_hit):
+    merged = rec["state"] == "MERGED"
+    ci = rec["ci"]
+    if ci["total"] == 0:
+        ci_state, ci_label = "todo", "CI 0/0"
+    elif ci["failed"]:
+        ci_state, ci_label = "blocked", "CI %d/%d" % (ci["ok"], ci["total"])
+    elif ci["ok"] == ci["total"]:
+        ci_state, ci_label = "done", "CI %d/%d" % (ci["ok"], ci["total"])
+    else:
+        ci_state, ci_label = "active", "CI %d/%d" % (ci["ok"], ci["total"])
+    led = ledger_hit or {}
+    led_ok = led.get("sha") == rec.get("headOid")
+    rev = rec["reviewer"] or (led_ok and led.get("reviewer") == "clean")
+    tst = rec["tester"] or (led_ok and led.get("tester") == "clean")
+    rel = is_released(rec)
+    steps = [
+        {"label": "Opened", "state": "done" if (merged or not rec["isDraft"]) else "todo"},
+        {"label": ci_label, "state": "done" if merged and ci_state != "blocked" and ci["total"] == 0 else ci_state},
+        {"label": "Reviewer", "state": "done" if rev or merged else "todo"},
+        {"label": "Tester", "state": "done" if tst or merged else "todo"},
+        {"label": "Merged", "state": "done" if merged else "todo"},
+        {"label": ("Released in %s" % rel.get("version") if rel and rel.get("version") else "Released"),
+         "state": "done" if rel else "todo"},
+    ]
+    return steps
+
+
+def finish_state(done, total, steps, blocked=False):
+    if blocked or any(s["state"] == "blocked" for s in steps):
+        return "blocked"
+    if total and done == total:
+        return "done"
+    return "active" if done else "todo"
+
+
+def pr_item(kind_ref, rec, auto, shared, error, entry_ref=None, title=None):
+    item = {"kind": "pr", "ref": kind_ref, "title": title or "", "auto": auto, "url": None,
+            "progress": {"done": 0, "total": 6}, "state": "unknown", "steps": [],
+            "shared_with": shared, "error": error}
+    if not rec:
+        return item
+    led = ledger_entry(rec["number"])
+    steps = pr_steps(rec, led)
+    done = sum(1 for s in steps if s["state"] == "done")
+    item.update({"title": rec["title"] or title or "", "url": rec["url"], "steps": steps,
+                 "progress": {"done": done, "total": len(steps)}})
+    blocked = bool(led and led.get("hold")) or rec["state"] == "CLOSED"
+    item["state"] = finish_state(done, len(steps), steps, blocked)
+    if led:
+        item["ledger"] = {k: led.get(k) for k in ("reviewer", "tester", "hold", "user_approved", "sha")
+                          if k in led}
+        item["ledger"]["sha_matches_head"] = led.get("sha") == rec.get("headOid")
+    return item
+
+
+def cmd_status(args):
+    name = resolve_session(args.session)
+    manifest = load_manifest(name)
+    d = ddir()
+    cache_path = os.path.join(d, ".cache.json")
+    cache_lock = os.path.join(d, ".cache.lock")
+    now = time.time()
+    mans = all_manifests()
+
+    # needed keys across THIS session (explicit prs + branches)
+    want_pr, want_br = {}, {}
+    for m in mans:
+        for i in m["items"]:
+            if i.get("kind") == "pr":
+                repo, n = split_pr(i["ref"])
+                want_pr.setdefault(repo, set()).add(n)
+            elif i.get("kind") == "branch":
+                repo, b = split_branch(i["ref"])
+                want_br.setdefault(repo, set()).add(b)
+    mine_pr, mine_br = {}, {}
+    for i in manifest["items"]:
+        if i.get("kind") == "pr":
+            repo, n = split_pr(i["ref"])
+            mine_pr.setdefault(repo, set()).add(n)
+        elif i.get("kind") == "branch":
+            repo, b = split_branch(i["ref"])
+            mine_br.setdefault(repo, set()).add(b)
+
+    cache = read_json(cache_path, {"version": 1, "refs": {}, "meta": {}})
+    refs = cache.setdefault("refs", {})
+    meta = cache.setdefault("meta", {})
+    force = bool(args.refresh)
+    if force and now - meta.get("last_forced", 0) < FORCE_FLOOR_S:
+        force = False
+    if force:
+        meta["last_forced"] = now
+
+    t = ttl()
+
+    def fresh(key):
+        e = refs.get(key)
+        if not e:
+            return False
+        if frozen(e):
+            return True
+        return (not force) and now - e.get("fetched_at", 0) < t
+
+    errors = {}  # repo -> message
+    dl = Deadline(budget())
+    fetched_any = False
+    for repo in sorted(set(mine_pr) | set(mine_br)):
+        need_n = sorted(n for n in mine_pr.get(repo, ()) if not fresh(pr_key(repo, n)))
+        need_b = sorted(b for b in mine_br.get(repo, ()) if not fresh(br_key(repo, b)))
+        if not need_n and not need_b:
+            continue
+        try:
+            prs, brs = fetch_repo(repo, need_n, need_b, dl)
+        except (RuntimeError, OSError) as e:
+            errors[repo] = str(e)
+            continue
+        fetched_any = True
+        ts = time.time()
+        for n, rec in prs.items():
+            refs[pr_key(repo, n)] = {"fetched_at": ts, "rec": rec}
+        for b, rec in brs.items():
+            refs[br_key(repo, b)] = {"fetched_at": ts, "rec": rec}
+    if fetched_any or force:
+        with locked(cache_lock):
+            disk = read_json(cache_path, {"version": 1, "refs": {}, "meta": {}})
+            disk.setdefault("refs", {}).update({k: v for k, v in refs.items()
+                                                if v.get("fetched_at", 0) >= now or k not in disk["refs"]})
+            disk.setdefault("meta", {}).update(meta)
+            write_atomic(cache_path, disk)
+
+    # derived PR numbers per manifest, to compute shared_with
+    def pr_set(m):
+        s = set()
+        for i in m["items"]:
+            if i.get("kind") == "pr":
+                s.add(i["ref"])
+            elif i.get("kind") == "branch":
+                repo, b = split_branch(i["ref"])
+                rec = (refs.get(br_key(repo, b)) or {}).get("rec")
+                if rec:
+                    s.add("%s#%d" % (repo, rec["number"]))
+        return s
+
+    others = [(m["session"], pr_set(m)) for m in mans if m["session"] != name]
+
+    def shared_for(ref):
+        return sorted(n for n, s in others if ref in s)
+
+    items = []
+    seen = set()
+    as_of = [now]
+    stale = bool(errors)
+    for i in manifest["items"]:
+        kind, ref = i.get("kind"), i.get("ref")
+        if kind == "pr":
+            repo, n = split_pr(ref)
+            if ref in seen:
+                continue
+            seen.add(ref)
+            e = refs.get(pr_key(repo, n))
+            rec = e.get("rec") if e else None
+            err = errors.get(repo)
+            if e:
+                as_of.append(e["fetched_at"])
+            if not rec and not err and e:
+                err = "PR not found"
+            if not e and not err:
+                err = "no data"
+            items.append(pr_item(ref, rec, False, shared_for(ref), err, title=i.get("title")))
+        elif kind == "branch":
+            repo, b = split_branch(ref)
+            e = refs.get(br_key(repo, b))
+            rec = e.get("rec") if e else None
+            err = errors.get(repo)
+            if e:
+                as_of.append(e["fetched_at"])
+            pushed, detail = git_branch_detail(b) if repo == default_repo() else (False, None)
+            steps = [
+                {"label": "Pushed", "state": "done" if (pushed or rec) else "todo"},
+                {"label": "Has PR", "state": "done" if rec else "todo"},
+                {"label": "Merged", "state": "done" if rec and rec["state"] == "MERGED" else "todo"},
+            ]
+            done = sum(1 for s in steps if s["state"] == "done")
+            bi = {"kind": "branch", "ref": ref, "title": i.get("title") or b, "auto": False,
+                  "url": rec["url"] if rec else None, "progress": {"done": done, "total": 3},
+                  "state": "unknown" if (err and not rec and not pushed) else finish_state(done, 3, steps),
+                  "steps": steps, "shared_with": [], "error": err}
+            if detail:
+                bi["detail"] = detail
+            items.append(bi)
+            if rec:
+                pref = "%s#%d" % (repo, rec["number"])
+                if pref not in seen and not any(x.get("ref") == pref for x in manifest["items"]):
+                    seen.add(pref)
+                    items.append(pr_item(pref, rec, True, shared_for(pref), err))
+    out = {"version": VERSION, "session": name, "as_of": iso(min(as_of)), "stale": stale, "items": items}
+    sid = manifest.get("session_id")
+    if sid:
+        out["session_id"] = sid
+    print(json.dumps(out, indent=2, sort_keys=True))
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="cpzed-deliverables")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    a = sub.add_parser("add")
+    a.add_argument("kind", choices=["pr", "branch"])
+    a.add_argument("ref")
+    a.add_argument("--title")
+    a.add_argument("--session")
+    a.add_argument("--session-id", dest="session_id")
+    a.set_defaults(fn=cmd_add)
+    r = sub.add_parser("rm")
+    r.add_argument("ref")
+    r.add_argument("--session")
+    r.set_defaults(fn=cmd_rm)
+    l = sub.add_parser("list")
+    l.add_argument("--session")
+    l.add_argument("--json", action="store_true")
+    l.set_defaults(fn=cmd_list)
+    s = sub.add_parser("status")
+    s.add_argument("--session", required=True)
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--refresh", action="store_true")
+    s.set_defaults(fn=cmd_status)
+    args = ap.parse_args(argv)
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()
