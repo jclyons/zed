@@ -215,6 +215,36 @@ class Acceptance(Base):
         with self.assertRaises(AssertionError):
             validate(bad, SCHEMA)
 
+    def _merged_pair(self, deployed_commit_index, write_deployed=True):
+        shas = self.make_git()
+        if write_deployed:
+            os.makedirs(os.path.join(self.home, ".claude", "deliverables"), exist_ok=True)
+            with open(os.path.join(self.home, ".claude", "deliverables", "deployed.json"), "w") as f:
+                json.dump({"commit": shas[deployed_commit_index], "version": "9.9.9"}, f)
+        self.set_data({"prs": {"jclyons/zed#1": pr_node(1, "merged", state="MERGED", merge_oid=shas[2])}, "branches": {}})
+        self.run_cli("add", "pr", "1", "--session", "s")
+        env = {"CPZED_DELIVERABLES_TTL": "0"}
+        first = self.status("s", extra=env)
+        self.status("s", extra=env)
+        return first, self.gh_calls()
+
+    def test_6_merged_not_ancestor_of_deployed_is_refetched(self):
+        first, calls = self._merged_pair(1)  # deployed = c1, merge commit = c2 (newer, NOT an ancestor)
+        self.assertEqual(len(calls), 2, calls)
+        self.assertEqual(first["items"][0]["steps"][-1], {"label": "Released", "state": "todo"})
+
+    def test_7_merged_without_deployed_json_is_refetched(self):
+        first, calls = self._merged_pair(0, write_deployed=False)
+        self.assertEqual(len(calls), 2, calls)
+        self.assertEqual(first["items"][0]["steps"][-1]["state"], "todo")
+
+    def test_8_reserved_session_names_rejected(self):
+        for bad in (".cache", "deployed", "cache", ".hidden"):
+            p = self.run_cli("add", "pr", "1", "--session", bad, check=False)
+            self.assertNotEqual(p.returncode, 0, bad)
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".claude", "deliverables", "deployed.json")))
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".claude", "deliverables", ".cache.json")))
+
 
 class Extras(Base):
     def test_add_is_idempotent_and_rm(self):

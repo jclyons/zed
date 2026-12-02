@@ -34,6 +34,7 @@ import time
 
 VERSION = 1
 FORCE_FLOOR_S = 30
+RESERVED_SESSIONS = {"deployed", "cache"}  # <name>.json must not collide with deployed.json / .cache.json
 
 
 def home():
@@ -138,8 +139,8 @@ def session_name(args):
     name = getattr(args, "session", None) or os.environ.get("CPZED_SESSION")
     if not name:
         raise SystemExit("no session: pass --session NAME or set CPZED_SESSION")
-    if not re.fullmatch(r"[\w.-]+", name):
-        raise SystemExit("bad session name %r" % name)
+    if not re.fullmatch(r"\w[\w.-]*", name) or name in RESERVED_SESSIONS:
+        raise SystemExit("bad session name %r (reserved: %s)" % (name, ", ".join(sorted(RESERVED_SESSIONS))))
     return name
 
 
