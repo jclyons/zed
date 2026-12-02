@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+"""Mutation check: each acceptance case must PASS on the real script and FAIL on its mutant, 3 of 3 runs.
+Runs in a temp dir; mutants are copies of the script, the real script is never modified.
+Usage: python3 run-mutants.py [repeats=3]"""
+import os, subprocess, sys, tempfile, shutil
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SRC = os.path.join(HERE, "..", "cpzed-deliverables")
+MUTANTS = [
+    ("test_1_shared_pr_one_fetch", "cache never fresh (every session refetches)",
+     "return (not force) and now - e.get(\"fetched_at\", 0) < t", "return False"),
+    ("test_2_merged_released_never_refetched", "frozen() ignores released items",
+     "return bool(is_released(rec))", "return False"),
+    ("test_3_gh_timeout_returns_cache_stale_within_8s", "stale flag not set on fetch error",
+     "stale = bool(errors)", "stale = False"),
+    ("test_4_concurrent_adds_lose_nothing", "manifest flock removed",
+     "fcntl.flock(fd, fcntl.LOCK_EX)", "pass"),
+    ("test_5_output_validates_against_schema_v1", "required item field `error` dropped",
+     "\"shared_with\": shared, \"error\": error}", "\"shared_with\": shared}"),
+]
+
+
+def run(case, binpath):
+    env = dict(os.environ, CPZED_DELIVERABLES_BIN=binpath)
+    r = subprocess.run([sys.executable, "-m", "unittest", "test_deliverables.Acceptance." + case],
+                       cwd=HERE, env=env, capture_output=True, text=True)
+    return r.returncode == 0
+
+
+def main():
+    reps = int(sys.argv[1]) if len(sys.argv) > 1 else 3
+    src = open(SRC).read()
+    tmp = tempfile.mkdtemp(prefix="cpzed-mutants-")
+    bad = 0
+    try:
+        for case, desc, old, new in MUTANTS:
+            assert src.count(old) == 1, (desc, src.count(old))
+            mp = os.path.join(tmp, case + ".py")
+            open(mp, "w").write(src.replace(old, new))
+            base = sum(run(case, os.path.abspath(SRC)) for _ in range(reps))
+            killed = sum(not run(case, mp) for _ in range(reps))
+            print("%-52s baseline pass %d/%d  mutant killed %d/%d  (%s)" % (case, base, reps, killed, reps, desc))
+            bad += (base != reps) + (killed != reps)
+    finally:
+        shutil.rmtree(tmp, True)
+    sys.exit(1 if bad else 0)
+
+
+main()

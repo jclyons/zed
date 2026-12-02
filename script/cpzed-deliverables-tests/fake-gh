@@ -1,0 +1,19 @@
+#!/usr/bin/env python3
+"""Fake `gh` for cpzed-deliverables tests. Env: FAKE_GH_DATA (json file), FAKE_GH_LOG (append one line per call),
+FAKE_GH_MODE=hang (sleep 60). Only `gh api graphql -f query=...` is supported."""
+import json, os, re, sys, time
+with open(os.environ["FAKE_GH_LOG"], "a") as f:
+    f.write(" ".join(sys.argv[1:])[:400].replace("\n", " ") + "\n")
+if os.environ.get("FAKE_GH_MODE") == "hang":
+    time.sleep(60)
+data = json.load(open(os.environ["FAKE_GH_DATA"]))
+q = [a for a in sys.argv if a.startswith("query=")][0][6:]
+m = re.search(r'repository\(owner: "([^"]+)", name: "([^"]+)"\)', q)
+repo = "%s/%s" % m.groups()
+repo_out = {}
+for alias, n in re.findall(r"(pr\d+): pullRequest\(number: (\d+)\)", q):
+    repo_out[alias] = data["prs"].get("%s#%s" % (repo, n))
+for alias, b in re.findall(r'(br\d+): pullRequests\(headRefName: ("(?:[^"\\]|\\.)*")', q):
+    node = data["branches"].get("%s:%s" % (repo, json.loads(b)))
+    repo_out[alias] = {"nodes": [node] if node else []}
+print(json.dumps({"data": {"repository": repo_out}}))
