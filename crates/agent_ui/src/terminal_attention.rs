@@ -183,9 +183,15 @@ pub struct TerminalAttention {
     /// that cannot read the file keeps the last value; an unattached or
     /// vanished thread drops it.
     derived: BTreeMap<String, Vec<String>>,
+    /// Debounce state of the live stale marking (`terminal_lifecycle`).
+    lifecycle: crate::terminal_lifecycle::Tracker,
 }
 
 impl TerminalAttention {
+    pub fn lifecycle_mut(&mut self) -> &mut crate::terminal_lifecycle::Tracker {
+        &mut self.lifecycle
+    }
+
     pub fn init(cx: &mut App) -> Entity<Self> {
         if let Some(existing) = Self::try_global(cx) {
             return existing;
@@ -562,7 +568,7 @@ async fn poll_targets(
     poll_threads(this, threads, Vec::new(), None, fetch, cx).await;
 }
 
-async fn poll_threads(
+pub(crate) async fn poll_threads(
     this: &Entity<TerminalAttention>,
     threads: AttachThreads,
     probes: Vec<(String, ForegroundProbe)>,
@@ -584,7 +590,8 @@ async fn poll_threads(
     }
     let need_fetch = should_poll(&targets);
     let local_targets = targets.clone();
-    let (json, running, jobs, derived) = cx
+    let lifecycle_dir = jobs_dir.clone();
+    let (json, running, jobs, derived, classes) = cx
         .background_executor()
         .spawn(async move {
             let json = if need_fetch {
@@ -616,7 +623,20 @@ async fn poll_threads(
                 }
                 jobs
             });
-            (json, running, jobs, derived)
+            let classes: BTreeMap<String, crate::terminal_lifecycle::Class> = local_targets
+                .iter()
+                .map(|(thread, target)| {
+                    (
+                        thread.clone(),
+                        crate::terminal_lifecycle::classify(
+                            json.as_deref(),
+                            lifecycle_dir.as_deref(),
+                            target,
+                        ),
+                    )
+                })
+                .collect();
+            (json, running, jobs, derived, classes)
         })
         .await;
     cx.update(|cx| {
@@ -630,7 +650,8 @@ async fn poll_threads(
                 cx,
             );
             this.apply_derived(derived, cx);
-        })
+        });
+        crate::terminal_lifecycle::apply(this, &classes, cx);
     });
 }
 

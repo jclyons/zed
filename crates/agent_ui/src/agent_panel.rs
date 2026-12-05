@@ -39,6 +39,7 @@ use crate::ExpandMessageEditor;
 use crate::ManageProfiles;
 use crate::agent_connection_store::AgentConnectionStore;
 use crate::completion_provider::{AgentContextSelection, AgentContextSource};
+use crate::terminal_lifecycle;
 use crate::terminal_restore;
 use crate::terminal_restore_store::{
     TerminalRestoreState, TerminalRestoreStore, entries_to_restore,
@@ -480,9 +481,6 @@ struct SerializedActiveThread {
     title: Option<String>,
     work_dirs: Option<SerializedPathList>,
 }
-
-/// Shown before a restored thread's title when its command's target is gone.
-const STALE_TITLE_PREFIX: &str = "[stale] ";
 
 pub fn init(cx: &mut App) {
     cx.observe_new(
@@ -2417,19 +2415,32 @@ impl AgentPanel {
     }
 
     /// CPZed: the marker the sidebar shows for a stale thread.
-    fn mark_stale_title(title: SharedString) -> SharedString {
-        if title.starts_with(STALE_TITLE_PREFIX) {
-            title
-        } else {
-            SharedString::from(format!("{STALE_TITLE_PREFIX}{title}"))
+    fn strip_stale_title(title: &SharedString) -> SharedString {
+        match terminal_lifecycle::strip_marker(title) {
+            rest if rest.len() != title.len() => SharedString::from(rest.to_string()),
+            _ => title.clone(),
         }
     }
 
-    fn strip_stale_title(title: &SharedString) -> SharedString {
-        match title.strip_prefix(STALE_TITLE_PREFIX) {
-            Some(rest) => SharedString::from(rest.to_string()),
-            None => title.clone(),
-        }
+    /// CPZed (L1): the lifecycle poll marks or clears a thread. Keeps the open
+    /// terminal's flag in step with the restore store so a later persist does
+    /// not undo it.
+    pub(crate) fn set_terminal_marker(
+        &mut self,
+        thread: &str,
+        marker: terminal_lifecycle::Marker,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(terminal) = self
+            .terminals
+            .iter_mut()
+            .find_map(|(id, terminal)| (id.to_key_string() == thread).then_some(terminal))
+        else {
+            return;
+        };
+        terminal.stale = marker != terminal_lifecycle::Marker::Live;
+        cx.emit(AgentPanelEvent::EntryChanged);
+        cx.notify();
     }
 
     fn create_terminal_shell(
@@ -2748,6 +2759,12 @@ impl AgentPanel {
                 init_command: terminal.init_command.clone(),
                 open: true,
                 stale: terminal.stale,
+                // Only the lifecycle poll decides `stopped`; keep it.
+                stopped: terminal.stale
+                    && restore_store
+                        .read(cx)
+                        .state(&terminal_id.to_key_string())
+                        .stopped,
             };
             restore_store.update(cx, |restore_store, cx| {
                 restore_store.set(&terminal_id.to_key_string(), state, cx);
@@ -2768,8 +2785,16 @@ impl AgentPanel {
         let (mut title, mut custom_title) =
             (terminal.terminal_title(cx), terminal.custom_title(cx));
         if terminal.stale {
-            title = Self::mark_stale_title(title);
-            custom_title = custom_title.map(Self::mark_stale_title);
+            let stopped = TerminalRestoreStore::try_global(cx)
+                .is_some_and(|store| store.read(cx).state(&terminal_id.to_key_string()).stopped);
+            let marker = if stopped {
+                terminal_lifecycle::Marker::Stopped
+            } else {
+                terminal_lifecycle::Marker::Stale
+            };
+            title = terminal_lifecycle::with_marker(&title, marker).into();
+            custom_title =
+                custom_title.map(|title| terminal_lifecycle::with_marker(&title, marker).into());
         }
         Some(TerminalThreadMetadata {
             terminal_id,
@@ -8211,6 +8236,7 @@ mod tests {
             init_command: command.map(str::to_string),
             open,
             stale,
+            stopped: false,
         }
     }
 
