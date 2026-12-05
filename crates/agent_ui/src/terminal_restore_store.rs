@@ -35,6 +35,10 @@ pub struct TerminalRestoreState {
     /// The command's target is gone (dead claude session).
     #[serde(default)]
     pub stale: bool,
+    /// With `stale`: the session was deliberately stopped (own sidebar
+    /// marker, never reattached). Older builds ignore it and show stale.
+    #[serde(default)]
+    pub stopped: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -345,11 +349,13 @@ mod tests {
             init_command: Some("claude attach dead9999".into()),
             open: true,
             stale: true,
+            stopped: false,
         };
         let live = TerminalRestoreState {
             init_command: Some("claude attach aaaa1111".into()),
             open: false,
             stale: false,
+            stopped: false,
         };
         first.update(cx, |store, cx| {
             store.set("stale-id", stale.clone(), cx);

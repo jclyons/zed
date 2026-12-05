@@ -597,6 +597,7 @@ pub fn annotate_agent_list(list: &mut serde_json::Value, cx: &App) {
             .init_command
             .map_or(serde_json::Value::Null, Into::into);
         row["stale"] = state.stale.into();
+        row["stopped"] = (state.stale && state.stopped).into();
         // BADGES (append-only): chips, whether the thread is open, whether
         // its terminal still runs `claude attach` on a live session, and the last terminal output
         // time (null: the terminal exposes no such timestamp).
@@ -1713,6 +1714,7 @@ mod tests {
                         init_command: Some(command.to_string()),
                         open: true,
                         stale,
+                        stopped: false,
                     };
                 store.set("dead", state("claude attach dead9999", true), cx);
                 store.set("live", state("claude attach aaaa1111", false), cx);
@@ -2831,6 +2833,7 @@ mod tests {
                         init_command: Some("claude attach aaaa1111".into()),
                         open: true,
                         stale: false,
+                        stopped: false,
                     },
                     cx,
                 );
@@ -2843,6 +2846,7 @@ mod tests {
                         init_command: Some("claude attach bbbb2222".into()),
                         open: false,
                         stale: false,
+                        stopped: false,
                     },
                     cx,
                 );
