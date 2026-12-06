@@ -22,7 +22,7 @@ use std::time::{Duration, SystemTime};
 
 use fs::Fs;
 use futures::StreamExt as _;
-use gpui::{App, AppContext as _, AsyncApp, Global};
+use gpui::{App, AsyncApp, Global};
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 
