@@ -8443,6 +8443,41 @@ mod tests {
         });
     }
 
+    /// The lifecycle poll's marker reaches an open terminal: its flag follows
+    /// the marker (so a later persist cannot undo it), and clears again.
+    #[gpui::test]
+    async fn test_set_terminal_marker_sets_and_clears_the_open_flag(cx: &mut TestAppContext) {
+        let live = restore_row("Live", "/project", 1);
+        let id = live.terminal_id;
+        let (workspace, mut cx) = setup_restore_workspace(
+            cx,
+            &[(
+                &live,
+                Some(restore_state(Some("claude attach aaaa1111"), true, false)),
+            )],
+            Some(LIVE_AGENTS),
+        )
+        .await;
+        let panel = load_panel(&workspace, &mut cx).await;
+        let key = id.to_key_string();
+        for (marker, stale) in [
+            (terminal_lifecycle::Marker::Stale, true),
+            (terminal_lifecycle::Marker::Live, false),
+            (terminal_lifecycle::Marker::Stopped, true),
+        ] {
+            panel.update(&mut cx, |panel, cx| {
+                panel.set_terminal_marker(&key, marker, cx)
+            });
+            panel.read_with(&cx, |panel, _| {
+                assert_eq!(panel.terminals[&id].stale, stale, "{marker:?}")
+            });
+        }
+        // An unknown thread id is ignored.
+        panel.update(&mut cx, |panel, cx| {
+            panel.set_terminal_marker("no-such-thread", terminal_lifecycle::Marker::Stale, cx)
+        });
+    }
+
     /// A stale thread keeps its command and stale flag (and a single "[stale] "
     /// marker) across repeated restarts, and never re-runs its command.
     #[gpui::test]

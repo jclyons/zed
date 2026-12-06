@@ -1696,6 +1696,42 @@ mod tests {
         let _ = parent_window;
     }
 
+    /// `--agent-list` `stopped` is true only for a stale thread marked stopped.
+    #[gpui::test]
+    async fn test_agent_list_rows_carry_stopped_only_when_stale_and_stopped(
+        cx: &mut TestAppContext,
+    ) {
+        let _app_state = init_test(cx);
+        let mut list = json!([
+            { "id": "stopped", "title": "s" },
+            { "id": "stale", "title": "d" },
+            { "id": "live", "title": "l" },
+            { "id": "plain", "title": "p" }
+        ]);
+        cx.update(|cx| {
+            let store = agent_ui::terminal_restore_store::TerminalRestoreStore::init(cx);
+            store.update(cx, |store, cx| {
+                let state =
+                    |stale, stopped| agent_ui::terminal_restore_store::TerminalRestoreState {
+                        init_command: Some("claude attach aaaa1111".to_string()),
+                        open: true,
+                        stale,
+                        stopped,
+                    };
+                store.set("stopped", state(true, true), cx);
+                store.set("stale", state(true, false), cx);
+                store.set("live", state(false, false), cx);
+            });
+            annotate_agent_list(&mut list, cx);
+        });
+        assert_eq!(list[0]["stale"], json!(true));
+        assert_eq!(list[0]["stopped"], json!(true));
+        assert_eq!(list[1]["stale"], json!(true));
+        assert_eq!(list[1]["stopped"], json!(false));
+        assert_eq!(list[2]["stopped"], json!(false));
+        assert_eq!(list[3]["stopped"], json!(false));
+    }
+
     /// `--agent-list` rows carry the saved `command` and the `stale` flag
     /// (append-only fields); a thread with no saved state is null/false.
     #[gpui::test]
