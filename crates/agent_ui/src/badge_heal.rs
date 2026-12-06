@@ -15,11 +15,12 @@ use std::path::Path;
 
 use crate::job_state::JobState;
 
-/// A job that will not come back: `done`, `exited`, `stopped`, `dead`.
+/// A job that will not come back: `stopped`, `failed`, `exited`, `dead`.
+/// NOT `done`: that is the normal state of a live, idle session.
 pub fn is_ended(job: &JobState) -> bool {
     matches!(
         job.state.as_deref().map(str::to_lowercase).as_deref(),
-        Some("done" | "exited" | "stopped" | "dead")
+        Some("stopped" | "failed" | "exited" | "dead")
     )
 }
 
@@ -181,10 +182,32 @@ mod tests {
         // An ended job never counts, even when newest.
         job(
             root.path(),
-            "done0004",
-            r#"{"state":"done","name":"mgr","updatedAt":"2026-12-06T12:00:00Z"}"#,
+            "stop0004",
+            r#"{"state":"stopped","name":"mgr","updatedAt":"2026-12-06T12:00:00Z"}"#,
         );
         assert_eq!(pick(root.path(), &d).as_deref(), Some("same0003"));
+    }
+
+    /// Real shape: every job has resumeSessionId == its own sessionId, so the
+    /// link rule never matches and the same-name rule does the work. An idle
+    /// (`done`) successor is a valid candidate.
+    #[test]
+    fn same_name_heals_with_real_resume_ids_and_a_done_successor() {
+        let root = tempfile::tempdir().unwrap();
+        job(
+            root.path(),
+            "dead0001",
+            r#"{"state":"stopped","name":"mgr","sessionId":"S1","resumeSessionId":"S1"}"#,
+        );
+        let d = JobState::read(root.path(), "dead0001").unwrap();
+        job(
+            root.path(),
+            "new00002",
+            r#"{"state":"done","name":"mgr (2)","sessionId":"S2","resumeSessionId":"S2","updatedAt":"2026-12-06T10:00:00Z"}"#,
+        );
+        assert_eq!(pick(root.path(), &d).as_deref(), Some("new00002"));
+        assert!(is_usable(&JobState::read(root.path(), "new00002").unwrap()));
+        assert!(!is_usable(&d));
     }
 
     #[test]

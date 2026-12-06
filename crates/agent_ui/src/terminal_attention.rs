@@ -1671,4 +1671,29 @@ mod tests {
         }
         assert_eq!(badges_now(&store, cx), badges_of(&["opus", "bg"]));
     }
+
+    /// `done` is a live idle session: a done target with an intact job file
+    /// keeps its own badges, even with a newer same-name job around.
+    #[gpui::test]
+    async fn heal_leaves_a_done_target_alone(cx: &mut gpui::TestAppContext) {
+        let _home = install_config(cx, r#"{"version":1,"badges":{"grace_polls":0}}"#);
+        let store = cx.update(|cx| TerminalAttention::init(cx));
+        let jobs = tempfile::tempdir().unwrap();
+        let mut async_cx = cx.to_async();
+        write_job(
+            jobs.path(),
+            "dead0001",
+            r#"{"state":"done","name":"mgr","sessionId":"S1","resumeSessionId":"S1","template":"bg","respawnFlags":["--model","opus"]}"#,
+        );
+        write_job(
+            jobs.path(),
+            "newer002",
+            r#"{"state":"done","name":"mgr (2)","sessionId":"S2","resumeSessionId":"S2","template":"fg","respawnFlags":["--model","haiku"],"updatedAt":"2099-01-01T00:00:00Z"}"#,
+        );
+        const LIVE: &str = r#"[{"id":"dead0001","sessionId":"S1","name":"mgr","state":"done"}]"#;
+        for _ in 0..3 {
+            poll_heal(&store, jobs.path(), LIVE, &mut async_cx).await;
+            assert_eq!(badges_now(&store, cx), badges_of(&["opus", "bg"]));
+        }
+    }
 }
