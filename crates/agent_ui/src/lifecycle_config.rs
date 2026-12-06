@@ -482,7 +482,15 @@ pub enum OnStopped {
     Marker,
 }
 
-/// The values the thread side reads (L1: marking only).
+/// What a plain manual detach of a still-live session does
+/// (`thread.on_manual_detach`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnManualDetach {
+    Leave,
+    Reattach,
+}
+
+/// The values the thread side reads (L1 marking, L2 reattach).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     pub enabled: bool,
@@ -490,6 +498,11 @@ pub struct Settings {
     pub poll: Duration,
     pub stale_debounce_polls: u32,
     pub on_stopped: OnStopped,
+    pub on_manual_detach: OnManualDetach,
+    pub manual_detach_reattach_after: Duration,
+    /// Wait before try N+1 (the last entry repeats). Never empty.
+    pub reattach_backoff: Vec<Duration>,
+    pub reattach_max_tries: u32,
 }
 
 impl Settings {
@@ -510,6 +523,36 @@ impl Settings {
                 Some("marker") => OnStopped::Marker,
                 _ => OnStopped::Close,
             },
+            on_manual_detach: match effective["thread"]["on_manual_detach"].as_str() {
+                Some("reattach") => OnManualDetach::Reattach,
+                _ => OnManualDetach::Leave,
+            },
+            manual_detach_reattach_after: Duration::from_secs(number(
+                "thread",
+                "manual_detach_reattach_after_s",
+            )),
+            reattach_backoff: {
+                let list: Vec<Duration> = effective["thread"]["reattach_backoff_s"]
+                    .as_array()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_u64)
+                            .map(Duration::from_secs)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if list.is_empty() {
+                    vec![
+                        Duration::from_secs(5),
+                        Duration::from_secs(30),
+                        Duration::from_secs(120),
+                    ]
+                } else {
+                    list
+                }
+            },
+            reattach_max_tries: number("thread", "reattach_max_tries").min(100) as u32,
         }
     }
 }

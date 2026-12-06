@@ -591,7 +591,8 @@ pub(crate) async fn poll_threads(
     let need_fetch = should_poll(&targets);
     let local_targets = targets.clone();
     let lifecycle_dir = jobs_dir.clone();
-    let (json, running, jobs, derived, classes) = cx
+    let reattach_targets = targets.clone();
+    let (json, running, foreground, jobs, derived, classes, facts) = cx
         .background_executor()
         .spawn(async move {
             let json = if need_fetch {
@@ -599,11 +600,17 @@ pub(crate) async fn poll_threads(
             } else {
                 Some("[]".to_string())
             };
-            let running: BTreeMap<String, bool> = probes
+            // One probe per thread (it is FnOnce): the foreground argv feeds
+            // both the attach check and the L2 "shell is in front" gate.
+            let foreground: BTreeMap<String, crate::terminal_reattach::Foreground> = probes
                 .into_iter()
-                .filter_map(|(id, probe)| {
-                    let target = typed.get(&id)?;
-                    Some((id, probe_running(target, probe)?))
+                .filter(|(id, _)| typed.contains_key(id))
+                .map(|(id, probe)| (id, crate::terminal_reattach::Foreground::of(probe)))
+                .collect();
+            let running: BTreeMap<String, bool> = foreground
+                .iter()
+                .filter_map(|(id, foreground)| {
+                    Some((id.clone(), foreground.running(typed.get(id)?)?))
                 })
                 .collect();
             let mut derived = BTreeMap::new();
@@ -636,7 +643,15 @@ pub(crate) async fn poll_threads(
                     )
                 })
                 .collect();
-            (json, running, jobs, derived, classes)
+            // CPZed L2: a saved id that moved (same sessionId, new id) is live.
+            let mut classes = classes;
+            let facts = crate::terminal_reattach::gather(
+                json.as_deref(),
+                lifecycle_dir.as_deref(),
+                &local_targets,
+                &mut classes,
+            );
+            (json, running, foreground, jobs, derived, classes, facts)
         })
         .await;
     cx.update(|cx| {
@@ -651,7 +666,17 @@ pub(crate) async fn poll_threads(
             );
             this.apply_derived(derived, cx);
         });
-        crate::terminal_lifecycle::apply(this, &classes, cx);
+        let revived = crate::terminal_lifecycle::apply(this, &classes, cx);
+        crate::terminal_reattach::apply(
+            &crate::terminal_reattach::Poll {
+                classes: &classes,
+                facts: &facts,
+                foreground: &foreground,
+                targets: &reattach_targets,
+                revived: &revived,
+            },
+            cx,
+        );
     });
 }
 

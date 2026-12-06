@@ -7039,6 +7039,16 @@ impl Sidebar {
                             })
                             .ok();
                     });
+                    // CPZed (L2): retype the saved `claude attach` into this
+                    // thread; the poll applies the usual gates.
+                    let thread_key = terminal_id.to_key_string();
+                    let menu = if agent_ui::terminal_reattach::can_reattach(&thread_key, cx) {
+                        menu.entry("Reattach", None, move |_, cx| {
+                            agent_ui::terminal_reattach::request_reattach(&thread_key, cx);
+                        })
+                    } else {
+                        menu
+                    };
                     Self::append_row_menu(
                         menu,
                         &menu_sidebar,
