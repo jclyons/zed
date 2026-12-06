@@ -108,7 +108,8 @@ class Restart(Env):
         self.agents([{"id": "abcd1234", "sessionId": SID, "name": "cpzed-x", "state": "idle"}])
         self.run_cli("--once", dt=120)
         self.assertEqual(self.respawns(), ["abcd1234"])
-        self.assertIn("verified OK", self.run_cli("--once", dt=200).stdout)
+        with open(os.path.join(self.lc, "supervise.log")) as f:
+            self.assertIn("verified OK", f.read())
 
     def test_failed_row_is_dead(self):
         self.dead_session()
