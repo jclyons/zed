@@ -1,0 +1,281 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CPZed thread lifecycle config (~/.config/cpzed/lifecycle.json)",
+  "description": "Subset of JSON Schema read by script/cpzed/lifecycle_config.py and crates/agent_ui/src/lifecycle_config.rs. Keywords: type, enum, minimum, maximum, minItems, items, properties, additionalProperties, default, x-not-implemented. An object's default is the tree of its children's defaults.",
+  "type": "object",
+  "properties": {
+    "version": {
+      "type": "integer",
+      "enum": [
+        1
+      ],
+      "default": 1
+    },
+    "enabled": {
+      "type": "boolean",
+      "default": true
+    },
+    "dry_run": {
+      "type": "boolean",
+      "default": false
+    },
+    "hosts": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {
+        "studio": "Jonathans-Mac-Studio.local",
+        "mbp": "Jonathans-MacBook-Pro.local"
+      }
+    },
+    "supervisor": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "interval_s": {
+          "type": "integer",
+          "default": 60,
+          "minimum": 10,
+          "maximum": 86400
+        },
+        "runner": {
+          "type": "string",
+          "enum": [
+            "launchd",
+            "manager-tick",
+            "off"
+          ],
+          "default": "launchd"
+        }
+      }
+    },
+    "restart": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "keep-list",
+            "prefixes",
+            "off"
+          ],
+          "default": "keep-list"
+        },
+        "prefixes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "cpzed-"
+          ]
+        },
+        "max_restarts": {
+          "type": "integer",
+          "default": 3,
+          "minimum": 0,
+          "maximum": 100
+        },
+        "window_min": {
+          "type": "integer",
+          "default": 60,
+          "minimum": 1,
+          "maximum": 10080
+        },
+        "backoff_s": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "minItems": 1,
+          "default": [
+            60,
+            300,
+            900
+          ]
+        },
+        "verify_after_s": {
+          "type": "integer",
+          "default": 90,
+          "minimum": 1,
+          "maximum": 3600
+        },
+        "load_gate": {
+          "type": "integer",
+          "default": 12,
+          "minimum": 0,
+          "maximum": 1000
+        }
+      }
+    },
+    "thread": {
+      "type": "object",
+      "properties": {
+        "poll_s": {
+          "type": "integer",
+          "default": 5,
+          "minimum": 1,
+          "maximum": 3600
+        },
+        "stale_debounce_polls": {
+          "type": "integer",
+          "default": 2,
+          "minimum": 1,
+          "maximum": 100
+        },
+        "on_stopped": {
+          "type": "string",
+          "enum": [
+            "close",
+            "marker"
+          ],
+          "default": "close"
+        },
+        "on_manual_detach": {
+          "type": "string",
+          "enum": [
+            "leave",
+            "reattach"
+          ],
+          "default": "leave"
+        },
+        "manual_detach_reattach_after_s": {
+          "type": "integer",
+          "default": 30,
+          "minimum": 0,
+          "maximum": 86400
+        },
+        "reattach_backoff_s": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "minItems": 1,
+          "default": [
+            5,
+            30,
+            120
+          ]
+        },
+        "reattach_max_tries": {
+          "type": "integer",
+          "default": 3,
+          "minimum": 0,
+          "maximum": 100
+        },
+        "link_lost_reattach": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
+    "mirror": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "source": {
+          "type": "string",
+          "default": "studio"
+        },
+        "direction": {
+          "type": "string",
+          "enum": [
+            "one-way"
+          ],
+          "default": "one-way",
+          "x-not-implemented": [
+            "two-way"
+          ]
+        },
+        "interval_s": {
+          "type": "integer",
+          "default": 60,
+          "minimum": 10,
+          "maximum": 86400
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "all",
+            "prefixes"
+          ],
+          "default": "all"
+        },
+        "prefixes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "max_writes_per_pass": {
+          "type": "integer",
+          "default": 10,
+          "minimum": 1,
+          "maximum": 50
+        },
+        "unreachable_backoff_min": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "minItems": 1,
+          "default": [
+            1,
+            5,
+            15
+          ]
+        },
+        "order": {
+          "type": "boolean",
+          "default": true
+        },
+        "sync_config": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
+    "stale_marker": {
+      "type": "string",
+      "enum": [
+        "source-sets",
+        "viewer-polls"
+      ],
+      "default": "source-sets"
+    },
+    "remote_poll_s": {
+      "type": "integer",
+      "default": 15,
+      "minimum": 5,
+      "maximum": 3600
+    },
+    "machines": {
+      "type": "object",
+      "default": {
+        "mbp": {
+          "supervisor": {
+            "enabled": false
+          },
+          "restart": {
+            "enabled": false
+          }
+        }
+      }
+    }
+  }
+}
