@@ -659,8 +659,11 @@ pub(crate) async fn poll_threads(
 pub fn start_polling(cx: &mut App) {
     let this = TerminalAttention::init(cx);
     cx.spawn(async move |cx| {
+        let mut interval = POLL_INTERVAL;
         loop {
-            cx.background_executor().timer(POLL_INTERVAL).await;
+            cx.background_executor().timer(interval).await;
+            // CPZed LC: `thread.poll_s`; also the mtime re-stat of lifecycle.json.
+            interval = crate::lifecycle_config::refresh(cx).await.poll;
             poll_once(&this, cx).await;
         }
     })

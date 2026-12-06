@@ -16,6 +16,7 @@ mod external_source_prompt;
 mod inline_assistant;
 mod inline_prompt_editor;
 pub mod job_state;
+pub mod lifecycle_config;
 mod mention_set;
 mod message_editor;
 mod mode_selector;
@@ -692,7 +693,10 @@ pub fn init(
     terminal_thread_metadata_store::init(cx);
     terminal_restore_store::TerminalRestoreStore::init(cx);
     #[cfg(not(any(test, feature = "test-support")))]
-    terminal_attention::start_polling(cx);
+    {
+        lifecycle_config::init(fs.clone(), cx);
+        terminal_attention::start_polling(cx);
+    }
 
     inline_assistant::init(fs.clone(), prompt_builder.clone(), cx);
     terminal_inline_assistant::init(fs.clone(), prompt_builder, cx);

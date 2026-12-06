@@ -18,7 +18,8 @@ use crate::agent_panel::AgentPanel;
 use crate::terminal_restore_store::{TerminalRestoreState, TerminalRestoreStore};
 use crate::terminal_thread_metadata_store::TerminalThreadMetadataStore;
 
-/// Polls in a row that must report the same gone-class before it is marked.
+/// Polls in a row that must report the same gone-class before it is marked
+/// (default of `thread.stale_debounce_polls`).
 pub const DEBOUNCE_POLLS: u8 = 2;
 
 pub const STALE_PREFIX: &str = "[stale] ";
@@ -135,7 +136,13 @@ pub struct Tracker {
 impl Tracker {
     /// Feed one poll's class for a thread currently showing `current`;
     /// returns the marker to switch to, if any.
-    pub fn observe(&mut self, thread: &str, class: Class, current: Marker) -> Option<Marker> {
+    pub fn observe(
+        &mut self,
+        thread: &str,
+        class: Class,
+        current: Marker,
+        debounce: u32,
+    ) -> Option<Marker> {
         let wanted = match class {
             Class::Unknown => return None, // never changes state, keeps the count
             Class::Live => {
@@ -150,7 +157,7 @@ impl Tracker {
             _ => 1,
         };
         self.pending.insert(thread.to_string(), (class, count));
-        (count >= DEBOUNCE_POLLS && current != wanted).then_some(wanted)
+        (u32::from(count) >= debounce && current != wanted).then_some(wanted)
     }
 
     /// Forget threads that are no longer polled.
@@ -166,6 +173,13 @@ pub fn apply(
     classes: &BTreeMap<String, Class>,
     cx: &mut App,
 ) {
+    // CPZed LC: `enabled` is the master switch (nothing is marked or cleared);
+    // `dry_run` only matters to reattach/restart (L2/L3), marking stays on;
+    // `on_stopped = close` has no close action yet, so it marks like `marker`.
+    let settings = crate::lifecycle_config::settings(cx);
+    if !settings.enabled {
+        return;
+    }
     let Some(restore) = TerminalRestoreStore::try_global(cx) else {
         return;
     };
@@ -179,7 +193,12 @@ pub fn apply(
         tracker.retain(|thread| classes.contains_key(thread));
         for (thread, class) in classes {
             let state = states[thread].clone();
-            if let Some(marker) = tracker.observe(thread, *class, Marker::of(&state)) {
+            if let Some(marker) = tracker.observe(
+                thread,
+                *class,
+                Marker::of(&state),
+                settings.stale_debounce_polls,
+            ) {
                 changes.push((thread.clone(), state, marker));
             }
         }
@@ -256,6 +275,7 @@ mod tests {
     const LIVE: &str =
         r#"[{"id":"aaaa1111","sessionId":"aaaa1111-0000","name":"live","state":"done"}]"#;
     const EMPTY: &str = "[]";
+    const D: u32 = DEBOUNCE_POLLS as u32;
 
     fn job(dir: &Path, id: &str, state: &str) {
         let path = dir.join(id);
@@ -300,27 +320,45 @@ mod tests {
     #[test]
     fn debounce_marks_on_the_second_poll_and_clears_at_once() {
         let mut tracker = Tracker::default();
-        assert_eq!(tracker.observe("t", Class::Dead, Marker::Live), None);
+        assert_eq!(tracker.observe("t", Class::Dead, Marker::Live, D), None);
         assert_eq!(
-            tracker.observe("t", Class::Dead, Marker::Live),
+            tracker.observe("t", Class::Dead, Marker::Live, D),
             Some(Marker::Stale)
         );
         // Already marked: nothing more to do.
-        assert_eq!(tracker.observe("t", Class::Dead, Marker::Stale), None);
+        assert_eq!(tracker.observe("t", Class::Dead, Marker::Stale, D), None);
         // Live again: cleared on the first poll.
         assert_eq!(
-            tracker.observe("t", Class::Live, Marker::Stale),
+            tracker.observe("t", Class::Live, Marker::Stale, D),
             Some(Marker::Live)
         );
         // One dead poll between two live ones never marks (respawn gap).
-        assert_eq!(tracker.observe("t", Class::Dead, Marker::Live), None);
-        assert_eq!(tracker.observe("t", Class::Live, Marker::Live), None);
-        assert_eq!(tracker.observe("t", Class::Dead, Marker::Live), None);
+        assert_eq!(tracker.observe("t", Class::Dead, Marker::Live, D), None);
+        assert_eq!(tracker.observe("t", Class::Live, Marker::Live, D), None);
+        assert_eq!(tracker.observe("t", Class::Dead, Marker::Live, D), None);
         // Dead then stopped restarts the count; stopped gets its own marker.
-        assert_eq!(tracker.observe("t", Class::Stopped, Marker::Live), None);
+        assert_eq!(tracker.observe("t", Class::Stopped, Marker::Live, D), None);
         assert_eq!(
-            tracker.observe("t", Class::Stopped, Marker::Live),
+            tracker.observe("t", Class::Stopped, Marker::Live, D),
             Some(Marker::Stopped)
+        );
+    }
+
+    /// Non-default `thread.stale_debounce_polls`: 1 marks at once, 3 waits for
+    /// the third poll, and a different class in between restarts the count.
+    #[test]
+    fn debounce_follows_the_configured_poll_count() {
+        let mut tracker = Tracker::default();
+        assert_eq!(
+            tracker.observe("t", Class::Dead, Marker::Live, 1),
+            Some(Marker::Stale)
+        );
+        let mut tracker = Tracker::default();
+        assert_eq!(tracker.observe("t", Class::Dead, Marker::Live, 3), None);
+        assert_eq!(tracker.observe("t", Class::Dead, Marker::Live, 3), None);
+        assert_eq!(
+            tracker.observe("t", Class::Dead, Marker::Live, 3),
+            Some(Marker::Stale)
         );
     }
 
@@ -329,14 +367,14 @@ mod tests {
         let mut tracker = Tracker::default();
         for marker in [Marker::Live, Marker::Stale, Marker::Stopped] {
             for _ in 0..5 {
-                assert_eq!(tracker.observe("t", Class::Unknown, marker), None);
+                assert_eq!(tracker.observe("t", Class::Unknown, marker, D), None);
             }
         }
         // An unknown poll between two dead polls neither resets nor advances.
-        assert_eq!(tracker.observe("t", Class::Dead, Marker::Live), None);
-        assert_eq!(tracker.observe("t", Class::Unknown, Marker::Live), None);
+        assert_eq!(tracker.observe("t", Class::Dead, Marker::Live, D), None);
+        assert_eq!(tracker.observe("t", Class::Unknown, Marker::Live, D), None);
         assert_eq!(
-            tracker.observe("t", Class::Dead, Marker::Live),
+            tracker.observe("t", Class::Dead, Marker::Live, D),
             Some(Marker::Stale)
         );
     }
@@ -466,5 +504,94 @@ mod tests {
         assert_eq!(shown(cx, live_id), (false, false, "Live".into()));
         let command = restore.read_with(cx, |s, _| s.state(&live_id.to_key_string()).init_command);
         assert_eq!(command.as_deref(), Some("claude attach aaaa1111"));
+    }
+
+    /// L1 reads LC's loader at NON-default values, end to end through
+    /// `poll_threads`: `stale_debounce_polls = 3` delays the mark to the third
+    /// poll, `enabled = false` stops marking and clearing altogether, and
+    /// `dry_run = true` does not suppress marking. Temp HOME only.
+    #[gpui::test]
+    async fn polls_follow_the_loaded_config(cx: &mut TestAppContext) {
+        let db = db::kvp::KeyValueStore::open_test_db("terminal_lifecycle_config").await;
+        let home = tempfile::tempdir().unwrap();
+        let write_config = |text: &str| {
+            let path = crate::lifecycle_config::config_path(home.path());
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write_config(r#"{"thread":{"stale_debounce_polls":3},"dry_run":true}"#);
+        let (restore, attention) = cx.update(|cx| {
+            TerminalThreadMetadataStore::init_global(cx);
+            crate::lifecycle_config::install_for_test(home.path(), cx);
+            (
+                TerminalRestoreStore::init_with_db(db, cx),
+                TerminalAttention::init(cx),
+            )
+        });
+        let settings = cx.update(|cx| crate::lifecycle_config::settings(cx));
+        assert_eq!(settings.stale_debounce_polls, 3);
+        assert!(settings.dry_run);
+        let jobs = tempfile::tempdir().unwrap();
+        job(jobs.path(), "aaaa1111", "done");
+        let id = crate::agent_panel::TerminalId::test_new();
+        cx.update(|cx| {
+            restore.update(cx, |store, cx| {
+                store.set(
+                    &id.to_key_string(),
+                    TerminalRestoreState {
+                        init_command: Some("claude attach aaaa1111".into()),
+                        open: true,
+                        ..Default::default()
+                    },
+                    cx,
+                )
+            });
+        });
+        let base_cx = cx.to_async();
+        let poll = |json: &'static str| {
+            let attention = attention.clone();
+            let jobs = jobs.path().to_path_buf();
+            let local: BTreeMap<String, String> =
+                [(id.to_key_string(), "aaaa1111".to_string())].into();
+            let threads = AttachThreads {
+                typed: local.clone(),
+                local,
+                ..Default::default()
+            };
+            let mut async_cx = base_cx.clone();
+            async move {
+                crate::terminal_attention::poll_threads(
+                    &attention,
+                    threads,
+                    Vec::new(),
+                    Some(jobs),
+                    move || Some(json.to_string()),
+                    &mut async_cx,
+                )
+                .await
+            }
+        };
+        let stale = |cx: &mut TestAppContext| {
+            restore.read_with(cx, |store, _| store.state(&id.to_key_string()).stale)
+        };
+        // Three dead polls are needed (the default would mark on the second).
+        poll(EMPTY).await;
+        poll(EMPTY).await;
+        assert!(!stale(cx));
+        poll(EMPTY).await;
+        assert!(stale(cx));
+        // enabled = false: the stale mark is neither cleared nor set.
+        write_config(r#"{"enabled":false}"#);
+        cx.update(crate::lifecycle_config::reload_for_test);
+        poll(LIVE).await;
+        assert!(
+            stale(cx),
+            "disabled: a live session does not clear the mark"
+        );
+        // Enabled again (back to defaults): live clears at once.
+        write_config("{}");
+        cx.update(crate::lifecycle_config::reload_for_test);
+        poll(LIVE).await;
+        assert!(!stale(cx));
     }
 }
