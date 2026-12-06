@@ -220,6 +220,10 @@ impl Reattacher {
             entry.detached_since_ms = None;
             entry.pending = false;
             entry.manual = false;
+            // A successful attach ends the try series: the next respawn gets
+            // a fresh budget (max_tries only bounds failed attempts in a row).
+            entry.tries = 0;
+            entry.next_at_ms = 0;
             return false;
         }
         let shell = obs.foreground.is_shell();
@@ -334,6 +338,15 @@ pub fn apply(poll: &Poll, cx: &mut App) {
             revived: poll.revived.contains(thread),
             started_at_ms: fact.started_at_ms,
         };
+        // Nothing to type: skip before a try is counted.
+        if restore
+            .read(cx)
+            .state(thread)
+            .init_command
+            .is_none_or(|command| command.trim().is_empty())
+        {
+            continue;
+        }
         let wants_write = cx
             .default_global::<Reattacher>()
             .observe(thread, &obs, &settings, now);
@@ -588,6 +601,29 @@ mod tests {
         assert!(!state.observe("t", &live, &settings, 4 * S));
     }
 
+    /// More successful respawns in a row than `reattach_max_tries`: each
+    /// attach seen running resets the budget, so none is left detached.
+    #[test]
+    fn successful_respawns_do_not_use_up_the_tries() {
+        let settings = Settings::default(); // 3 tries
+        let mut state = Reattacher::default();
+        let mut now = 100 * S;
+        state.observe("t", &obs(Class::Live, attach()), &settings, now);
+        for round in 0..6 {
+            // The session respawns (newer startedAt), the attach exited.
+            now += 10 * S;
+            let mut shell_obs = obs(Class::Live, shell());
+            shell_obs.started_at_ms = Some(now);
+            assert!(
+                state.observe("t", &shell_obs, &settings, now),
+                "round {round}"
+            );
+            // The attach comes up.
+            now += 6 * S;
+            assert!(!state.observe("t", &obs(Class::Live, attach()), &settings, now));
+        }
+    }
+
     #[test]
     fn dry_run_writes_nothing() {
         let settings = Settings {
@@ -759,7 +795,19 @@ mod tests {
                 .and_then(terminal_restore::attach_target)
                 .unwrap()
                 .to_string();
-            let local = BTreeMap::from([(key.clone(), target)]);
+            self.poll_with_target(cx, json, argv, &target).await;
+        }
+
+        /// A poll for an explicit attach target (the saved command may be blank).
+        async fn poll_with_target(
+            &self,
+            cx: &mut TestAppContext,
+            json: &'static str,
+            argv: &[&str],
+            target: &str,
+        ) {
+            let key = self.id.to_key_string();
+            let local = BTreeMap::from([(key.clone(), target.to_string())]);
             let threads = AttachThreads {
                 typed: local.clone(),
                 local,
@@ -944,6 +992,35 @@ mod tests {
         assert!(rig.typed(cx).is_empty());
         rig.set_config(cx, r#"{"enabled":false}"#);
         rig.poll(cx, OLD, SHELL).await;
+        assert!(rig.typed(cx).is_empty());
+    }
+
+    /// A blank saved command is never typed and costs no try.
+    #[gpui::test]
+    async fn blank_saved_command_is_skipped(cx: &mut TestAppContext) {
+        let rig = Rig::new(cx, "reattach_blank", "{}", ATTACH).await;
+        rig.job("aaaa1111", "done", "aaaa1111-0000");
+        rig.poll(cx, OLD, ATTACHED).await;
+        rig.poll(cx, EMPTY, SHELL).await;
+        rig.poll(cx, EMPTY, SHELL).await;
+        assert!(rig.state(cx).stale);
+        let key = rig.id.to_key_string();
+        cx.update(|cx| {
+            rig.restore.update(cx, |store, cx| {
+                let state = store.state(&key);
+                store.set(
+                    &key,
+                    TerminalRestoreState {
+                        init_command: Some("  ".into()),
+                        ..state
+                    },
+                    cx,
+                )
+            })
+        });
+        // Live again with a blank command: nothing typed (the thread has no
+        // attach target any more, so it is not even polled).
+        rig.poll_with_target(cx, OLD, SHELL, "aaaa1111").await;
         assert!(rig.typed(cx).is_empty());
     }
 }
