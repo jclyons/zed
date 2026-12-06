@@ -114,6 +114,12 @@
           "default": 12,
           "minimum": 0,
           "maximum": 1000
+        },
+        "prefix_max_age_min": {
+          "type": "integer",
+          "default": 60,
+          "minimum": 1,
+          "maximum": 10080
         }
       }
     },

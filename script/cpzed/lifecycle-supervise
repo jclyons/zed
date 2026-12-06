@@ -32,7 +32,10 @@ Per pass, under the lock:
        stopped  state.json "stopped", or the job dir is gone  (NEVER restarted)
        dead     no row (state not "stopped"), or a row with state "failed"
        unknown  CLI failure/garbage, unreadable state.json    (no action)
-  3. Restart ONLY dead entries, never held ones, never parked ones, and only
+  3. Restart ONLY entries seen dead in 2 consecutive passes (the count lives in
+     the ledger; live / stopped / unknown resets it; an empty, garbage or failed
+     `agents --json` is unknown, never dead: `claude respawn` also restarts
+     RUNNING sessions), never held or parked ones, and only
      after re-checking, immediately before acting, that no row has the same
      sessionId or the exact same name.  Restart = `claude respawn <8hex>`
      ONLY (same id and saved flags; resuming with flags would make a COPY).
@@ -48,7 +51,8 @@ Per pass, under the lock:
      job whose name starts with one of restart.prefixes AND whose state.json
      says "failed" (a killed idle session is indistinguishable from a
      `claude stop`, so prefix-found jobs are restarted only on proof of a
-     crash mid-work).
+     crash mid-work) and whose state.json was updated within the last
+     restart.prefix_max_age_min minutes (old failed job dirs are history).
   7. Every decision is logged (stdout + supervise.log).  dry_run (config or
      --dry-run) prints the decisions and writes NOTHING (no lock, log, ledger
      or alerts file).
@@ -70,6 +74,7 @@ import lifecycle_config  # noqa: E402
 ID_RE = re.compile(r"^[0-9a-f]{8}$")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 CLI_TIMEOUT_S = 30
+DEAD_PASSES = 2  # consecutive passes a session must be seen dead before a restart
 
 
 def now():
@@ -150,8 +155,8 @@ def agents_rows():
         if p.returncode != 0:
             return None
         rows = json.loads(p.stdout)
-        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
-            return None
+        if not isinstance(rows, list) or not rows or not all(isinstance(r, dict) for r in rows):
+            return None  # empty = daemon restarting: unknown, never "everything is dead"
         return rows
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
@@ -194,11 +199,13 @@ def classify(paths, entry, rows):
 
 
 def duplicate(entry, sid, rows):
-    """Reason string if a DIFFERENT live row has the sessionId or exact name."""
+    """Reason string if a live row is this session (own id, sessionId or exact name).
+    Rows in state stopped/failed are stale and ignored."""
     for r in rows:
-        mine = r.get("id") == entry["id"]
-        if mine and r.get("state") in ("failed", "stopped"):
+        if r.get("state") in ("failed", "stopped"):
             continue
+        if r.get("id") == entry["id"]:
+            return f"own row {entry['id']} is live"
         if sid and r.get("sessionId") == sid:
             return f"row {r.get('id')} already has sessionId {sid}"
         if entry.get("name") and r.get("name") == entry["name"]:
@@ -235,6 +242,15 @@ def load_keep(paths):
     return out
 
 
+def state_age_min(st):
+    """Minutes since state.json `updatedAt` (ISO-8601 Z), or None if unusable."""
+    try:
+        ts = datetime.datetime.fromisoformat(str(st.get("updatedAt")).replace("Z", "+00:00"))
+        return (now() - ts.timestamp()) / 60.0
+    except ValueError:
+        return None
+
+
 def candidates(paths, cfg):
     entries = load_keep(paths)
     if cfg["restart"]["scope"] == "prefixes":
@@ -249,7 +265,9 @@ def candidates(paths, cfg):
                 continue
             st, how = read_state(paths, jid)
             name = (st or {}).get("name") or ""
-            if how == "ok" and prefixes and name.startswith(prefixes) and st.get("state") == "failed":
+            age = state_age_min(st) if how == "ok" else None
+            if (how == "ok" and prefixes and name.startswith(prefixes) and st.get("state") == "failed"
+                    and age is not None and age <= cfg["restart"]["prefix_max_age_min"]):
                 entries.append({"id": jid, "name": name, "sessionId": st.get("sessionId"),
                                 "from": "prefix"})
     return entries
@@ -346,6 +364,18 @@ def _pass_locked(paths, cfg, out, dry, tag):
                             f"{'OK (live)' if a['verified'] else 'FAILED (not live)'}")
         out.log(f"{tag}{name} [{e['id']}]: {cls} ({reason})")
         if cls != "dead":
+            if rec.get("dead_passes") or rec.get("dead_since"):
+                rec["dead_passes"], rec["dead_since"] = 0, None
+                changed = True
+            continue
+        streak = rec.get("dead_passes", 0) + 1
+        if not dry:
+            rec["dead_passes"] = streak
+            rec.setdefault("dead_since", None)
+            rec["dead_since"] = rec["dead_since"] or t
+            changed = True
+        if streak < DEAD_PASSES:
+            out.log(f"{tag}{name}: dead in {streak}/{DEAD_PASSES} consecutive passes, waiting")
             continue
         if os.path.exists(os.path.join(paths.hold, name)) and NAME_RE.match(name):
             out.log(f"{tag}{name}: held, not restarting")
@@ -387,6 +417,9 @@ def _pass_locked(paths, cfg, out, dry, tag):
         if dup:
             out.log(f"{tag}{name}: duplicate guard: {dup}; skipping")
             continue
+        if os.path.exists(os.path.join(paths.home, lifecycle_config.OFF_REL)):
+            out.log(f"{tag}{name}: OFF file appeared, not restarting")
+            continue
         if dry:
             out.log(f"DRY-RUN {name}: would run: claude respawn {e['id']}")
             continue
@@ -399,6 +432,7 @@ def _pass_locked(paths, cfg, out, dry, tag):
             out.log(f"{name}: respawn rc={p.returncode} {(p.stdout + p.stderr).strip()[:200]}")
         except (OSError, subprocess.SubprocessError) as ex:
             out.log(f"{name}: respawn error: {ex}")
+        rec["dead_passes"], rec["dead_since"] = 0, None
         rec["attempts"].append({"ts": t, "ok": ok, "verified": None})
         rec["name"] = name
         changed = True
