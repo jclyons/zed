@@ -1,0 +1,559 @@
+#!/usr/bin/env python3
+"""CPZED-L3 lifecycle-supervise: restart dead keep-list claude bg sessions.
+
+README
+======
+Design: designs/thread-lifecycle.md section 5.2 (supervisor), 6.2 (restart),
+11 (config).  Python stdlib only.  Studio only (a session is restarted only
+by the machine whose `claude agents --json` lists it; see machines.mbp).
+
+    lifecycle-supervise --once            one pass (what the runner calls)
+    lifecycle-supervise --dry-run         print decisions, change nothing
+    lifecycle-supervise --hold NAME       never restart NAME (hold/<name>)
+    lifecycle-supervise --clear NAME      un-park NAME, reset its ledger, drop its hold
+    lifecycle-supervise --status [--json] effective settings (+sources), config
+                                          errors, keep-list, ledger, restart section
+
+State lives in ~/.claude/cpzed-lifecycle/ (HOME is honoured, tests use a temp
+HOME):  lock, keep.json, OFF, hold/<name>, ledger.json, alerts.log,
+supervise.log.  Job state is read from ~/.claude/jobs/<8hex>/state.json.
+
+keep.json: [{"id": "<8hex job id>", "name": ..., "sessionId": ..., "model": ...}].
+It is the only list of sessions that may be restarted; a missing file means
+nothing to restart.
+
+Per pass, under the lock:
+  1. Do nothing if the OFF file exists, or enabled / supervisor.enabled /
+     restart.enabled is false, or restart.scope is "off".  An unparsable
+     config or unknown version = do nothing destructive + one alerts.log line.
+  2. Classify each entry live / stopped / dead / unknown from
+     `claude agents --json` and the job's state.json (same rules as L1):
+       live     row present, state not stopped/failed
+       stopped  state.json "stopped", or the job dir is gone  (NEVER restarted)
+       dead     no row (state not "stopped"), or a row with state "failed"
+       unknown  CLI failure/garbage, unreadable state.json    (no action)
+  3. Restart ONLY entries seen dead in 2 consecutive passes (the count lives in
+     the ledger; live / stopped / unknown resets it; an empty, garbage or failed
+     `agents --json` is unknown, never dead: `claude respawn` also restarts
+     RUNNING sessions), never held or parked ones, and only
+     after re-checking, immediately before acting, that no row has the same
+     sessionId or the exact same name.  Restart = `claude respawn <8hex>`
+     ONLY (same id and saved flags; resuming with flags would make a COPY).
+  4. Loop guard (ledger.json, per session): at most restart.max_restarts
+     restarts per restart.window_min; between restarts wait
+     restart.backoff_s[n] (last value repeats); a restart is verified
+     restart.verify_after_s later (not live = failed).  When the budget is
+     used up the entry is PARKED and one line goes to alerts.log (the script
+     never messages anyone); `--clear NAME` un-parks it.
+  5. restart.load_gate: above that 1-minute load average restarts are skipped
+     (detection still runs).  0 disables the gate.
+  6. restart.scope: keep-list = keep.json only; prefixes = keep.json plus any
+     job whose name starts with one of restart.prefixes AND whose state.json
+     says "failed" (a killed idle session is indistinguishable from a
+     `claude stop`, so prefix-found jobs are restarted only on proof of a
+     crash mid-work) and whose state.json was updated within the last
+     restart.prefix_max_age_min minutes (old failed job dirs are history).
+  7. Every decision is logged (stdout + supervise.log).  dry_run (config or
+     --dry-run) prints the decisions and writes NOTHING (no lock, log, ledger
+     or alerts file).
+
+Test hooks (env): CPZED_LIFECYCLE_NOW (epoch seconds), CPZED_LIFECYCLE_LOAD
+(1-min load), CPZED_LIFECYCLE_HOSTNAME.
+"""
+import datetime
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import lifecycle_config  # noqa: E402
+
+ID_RE = re.compile(r"^[0-9a-f]{8}$")
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+CLI_TIMEOUT_S = 30
+DEAD_PASSES = 2  # consecutive passes a session must be seen dead before a restart
+
+
+def now():
+    v = os.environ.get("CPZED_LIFECYCLE_NOW")
+    if v:
+        return float(v)
+    import time
+    return time.time()
+
+
+def load1():
+    v = os.environ.get("CPZED_LIFECYCLE_LOAD")
+    if v:
+        return float(v)
+    try:
+        return os.getloadavg()[0]
+    except OSError:
+        return 0.0
+
+
+class Paths:
+    def __init__(self, home):
+        self.home = home
+        self.dir = os.path.join(home, ".claude", "cpzed-lifecycle")
+        self.lock = os.path.join(self.dir, "lock")
+        self.keep = os.path.join(self.dir, "keep.json")
+        self.ledger = os.path.join(self.dir, "ledger.json")
+        self.alerts = os.path.join(self.dir, "alerts.log")
+        self.log = os.path.join(self.dir, "supervise.log")
+        self.hold = os.path.join(self.dir, "hold")
+        self.jobs = os.path.join(home, ".claude", "jobs")
+
+
+def stamp(t):
+    return datetime.datetime.fromtimestamp(t).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+class Out:
+    """Decision log: stdout always; supervise.log unless read-only."""
+
+    def __init__(self, paths, write):
+        self.paths, self.write = paths, write
+
+    def log(self, msg):
+        line = f"{stamp(now())} {msg}"
+        print(line)
+        if self.write:
+            os.makedirs(self.paths.dir, exist_ok=True)
+            with open(self.paths.log, "a") as f:
+                f.write(line + "\n")
+
+    def alert(self, msg):
+        """One alerts.log line; an identical consecutive message is not repeated."""
+        if not self.write:
+            self.log(f"ALERT (not written, read-only): {msg}")
+            return
+        os.makedirs(self.paths.dir, exist_ok=True)
+        last = None
+        try:
+            with open(self.paths.alerts) as f:
+                rows = f.read().splitlines()
+            last = rows[-1].split(" ", 1)[1] if rows else None
+        except (OSError, IndexError):
+            pass
+        if last != msg:
+            with open(self.paths.alerts, "a") as f:
+                f.write(f"{stamp(now())} {msg}\n")
+        self.log(f"ALERT: {msg}")
+
+
+# ---------------------------------------------------------------- claude / jobs
+
+def agents_rows():
+    """Rows of `claude agents --json`, or None when the CLI is unusable."""
+    try:
+        p = subprocess.run(["claude", "agents", "--json"], capture_output=True,
+                           text=True, timeout=CLI_TIMEOUT_S)
+        if p.returncode != 0:
+            return None
+        rows = json.loads(p.stdout)
+        if not isinstance(rows, list) or not rows or not all(isinstance(r, dict) for r in rows):
+            return None  # empty = daemon restarting: unknown, never "everything is dead"
+        return rows
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def read_state(paths, job_id):
+    """(state dict|None, 'ok'|'gone'|'bad')."""
+    d = os.path.join(paths.jobs, job_id)
+    if not os.path.isdir(d):
+        return None, "gone"
+    try:
+        with open(os.path.join(d, "state.json")) as f:
+            st = json.load(f)
+        return (st, "ok") if isinstance(st, dict) else (None, "bad")
+    except (OSError, ValueError):
+        return None, "bad"
+
+
+def classify(paths, entry, rows):
+    """-> (class, reason).  Same rules as L1 (designs section 5.1)."""
+    if rows is None:
+        return "unknown", "claude agents --json failed"
+    st, how = read_state(paths, entry["id"])
+    if how == "gone":
+        return "stopped", "job dir gone"
+    if how == "bad":
+        return "unknown", "state.json unreadable"
+    row = next((r for r in rows if r.get("id") == entry["id"]), None)
+    state = st.get("state")
+    if row is not None:
+        rstate = row.get("state")
+        if rstate == "stopped" or state == "stopped":
+            return "stopped", "state stopped"
+        if rstate == "failed" or state == "failed":
+            return "dead", "row state failed"
+        return "live", "in agents --json"
+    if state == "stopped":
+        return "stopped", "state.json stopped"
+    return "dead", f"not in agents --json (state {state!r})"
+
+
+def duplicate(entry, sid, rows):
+    """Reason string if a live row is this session (own id, sessionId or exact name).
+    Rows in state stopped/failed are stale and ignored."""
+    for r in rows:
+        if r.get("state") in ("failed", "stopped"):
+            continue
+        if r.get("id") == entry["id"]:
+            return f"own row {entry['id']} is live"
+        if sid and r.get("sessionId") == sid:
+            return f"row {r.get('id')} already has sessionId {sid}"
+        if entry.get("name") and r.get("name") == entry["name"]:
+            return f"row {r.get('id')} already has name {entry['name']!r}"
+    return None
+
+
+# ---------------------------------------------------------------- files
+
+def read_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def load_keep(paths):
+    raw = read_json(paths.keep, [])
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for e in raw:
+        if isinstance(e, dict) and isinstance(e.get("id"), str) and ID_RE.match(e["id"]):
+            out.append(e)
+    return out
+
+
+def state_age_min(st):
+    """Minutes since state.json `updatedAt` (ISO-8601 Z), or None if unusable."""
+    try:
+        ts = datetime.datetime.fromisoformat(str(st.get("updatedAt")).replace("Z", "+00:00"))
+        return (now() - ts.timestamp()) / 60.0
+    except ValueError:
+        return None
+
+
+def candidates(paths, cfg):
+    entries = load_keep(paths)
+    if cfg["restart"]["scope"] == "prefixes":
+        known = {e["id"] for e in entries}
+        prefixes = tuple(cfg["restart"]["prefixes"])
+        try:
+            names = sorted(os.listdir(paths.jobs))
+        except OSError:
+            names = []
+        for jid in names:
+            if jid in known or not ID_RE.match(jid):
+                continue
+            st, how = read_state(paths, jid)
+            name = (st or {}).get("name") or ""
+            age = state_age_min(st) if how == "ok" else None
+            if (how == "ok" and prefixes and name.startswith(prefixes) and st.get("state") == "failed"
+                    and age is not None and age <= cfg["restart"]["prefix_max_age_min"]):
+                entries.append({"id": jid, "name": name, "sessionId": st.get("sessionId"),
+                                "from": "prefix"})
+    return entries
+
+
+def ledger_key(entry):
+    return entry.get("sessionId") or entry["id"]
+
+
+def window_attempts(rec, cfg, t):
+    lo = t - cfg["restart"]["window_min"] * 60
+    return [a for a in rec.get("attempts", []) if a["ts"] >= lo]
+
+
+# ---------------------------------------------------------------- config gate
+
+def effective(paths):
+    res = lifecycle_config.load(paths.home, os.environ.get("CPZED_LIFECYCLE_HOSTNAME"))
+    return res
+
+
+def off_reason(res, paths):
+    if res["do_nothing"]:
+        return "config unusable"
+    cfg = res["effective"]
+    if os.path.exists(os.path.join(paths.home, lifecycle_config.OFF_REL)):
+        return "OFF file present"
+    if not cfg["enabled"]:
+        return "enabled = false"
+    if not cfg["supervisor"]["enabled"]:
+        return "supervisor.enabled = false"
+    if not cfg["restart"]["enabled"]:
+        return "restart.enabled = false"
+    if cfg["restart"]["scope"] == "off":
+        return "restart.scope = off"
+    return None
+
+
+# ---------------------------------------------------------------- the pass
+
+def run_pass(paths, dry_cli=False):
+    res = effective(paths)
+    cfg = res["effective"]
+    dry = dry_cli or cfg["dry_run"]
+    out = Out(paths, write=not dry)
+    tag = "DRY-RUN " if dry else ""
+    if res["do_nothing"]:
+        out.alert("config unusable, doing nothing: " + "; ".join(res["errors"]))
+        return 0
+    why = off_reason(res, paths)
+    if why:
+        out.log(f"{tag}disabled ({why}): doing nothing")
+        return 0
+    lock_f = None
+    if not dry:
+        os.makedirs(paths.dir, exist_ok=True)
+        lock_f = open(paths.lock, "w")
+        try:
+            fcntl.flock(lock_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            out.log("another pass holds the lock: skipping")
+            return 0
+    try:
+        return _pass_locked(paths, cfg, out, dry, tag)
+    finally:
+        if lock_f:
+            lock_f.close()
+
+
+def _pass_locked(paths, cfg, out, dry, tag):
+    rc = cfg["restart"]
+    t = now()
+    ledger = read_json(paths.ledger, {})
+    if not isinstance(ledger, dict):
+        ledger = {}
+    entries = candidates(paths, cfg)
+    if not entries:
+        out.log(f"{tag}keep-list empty: nothing to restart")
+        return 0
+    rows = agents_rows()
+    changed = False
+    for e in entries:
+        key = ledger_key(e)
+        rec = ledger.setdefault(key, {"attempts": [], "parked": False, "name": e.get("name")})
+        name = e.get("name") or e["id"]
+        cls, reason = classify(paths, e, rows)
+        # verify earlier restarts that are due (never in dry-run: it writes)
+        if not dry:
+            for a in rec["attempts"]:
+                if a.get("verified") is None and t >= a["ts"] + rc["verify_after_s"]:
+                    a["verified"] = cls == "live"
+                    changed = True
+                    out.log(f"{name}: restart at {stamp(a['ts'])} verified "
+                            f"{'OK (live)' if a['verified'] else 'FAILED (not live)'}")
+        out.log(f"{tag}{name} [{e['id']}]: {cls} ({reason})")
+        if cls != "dead":
+            if rec.get("dead_passes") or rec.get("dead_since"):
+                rec["dead_passes"], rec["dead_since"] = 0, None
+                changed = True
+            continue
+        streak = rec.get("dead_passes", 0) + 1
+        if not dry:
+            rec["dead_passes"] = streak
+            rec.setdefault("dead_since", None)
+            rec["dead_since"] = rec["dead_since"] or t
+            changed = True
+        if streak < DEAD_PASSES:
+            out.log(f"{tag}{name}: dead in {streak}/{DEAD_PASSES} consecutive passes, waiting")
+            continue
+        if os.path.exists(os.path.join(paths.hold, name)) and NAME_RE.match(name):
+            out.log(f"{tag}{name}: held, not restarting")
+            continue
+        if rec.get("parked"):
+            out.log(f"{tag}{name}: parked, not restarting (use --clear {name})")
+            continue
+        recent = window_attempts(rec, cfg, t)
+        if len(recent) >= rc["max_restarts"]:
+            out.log(f"{tag}{name}: restart budget used up ({len(recent)}/{rc['max_restarts']} "
+                    f"in {rc['window_min']} min): PARKING")
+            if not dry:
+                rec["parked"] = True
+                changed = True
+            out.alert(f"{name} [{e['id']}] parked after {len(recent)} restarts in "
+                      f"{rc['window_min']} min; run lifecycle-supervise --clear {name}")
+            continue
+        if recent:
+            last = max(a["ts"] for a in recent)
+            if any(a.get("verified") is None for a in recent) and t < last + rc["verify_after_s"]:
+                out.log(f"{tag}{name}: last restart not verified yet, waiting")
+                continue
+            wait = rc["backoff_s"][min(len(recent) - 1, len(rc["backoff_s"]) - 1)]
+            if t < last + wait:
+                out.log(f"{tag}{name}: backoff, next restart in {int(last + wait - t)}s")
+                continue
+        load = load1()
+        if rc["load_gate"] and load > rc["load_gate"]:
+            out.log(f"{tag}{name}: load {load:.1f} > load_gate {rc['load_gate']}, skipping restart")
+            continue
+        # duplicate guard, re-checked immediately before acting
+        fresh = agents_rows()
+        if fresh is None:
+            out.log(f"{tag}{name}: agents --json failed on re-check, skipping")
+            continue
+        st, _ = read_state(paths, e["id"])
+        sid = e.get("sessionId") or (st or {}).get("sessionId")
+        dup = duplicate(e, sid, fresh)
+        if dup:
+            out.log(f"{tag}{name}: duplicate guard: {dup}; skipping")
+            continue
+        if os.path.exists(os.path.join(paths.home, lifecycle_config.OFF_REL)):
+            out.log(f"{tag}{name}: OFF file appeared, not restarting")
+            continue
+        if dry:
+            out.log(f"DRY-RUN {name}: would run: claude respawn {e['id']}")
+            continue
+        out.log(f"{name}: running: claude respawn {e['id']}")
+        ok = False
+        try:
+            p = subprocess.run(["claude", "respawn", e["id"]], capture_output=True,
+                               text=True, timeout=60)
+            ok = p.returncode == 0
+            out.log(f"{name}: respawn rc={p.returncode} {(p.stdout + p.stderr).strip()[:200]}")
+        except (OSError, subprocess.SubprocessError) as ex:
+            out.log(f"{name}: respawn error: {ex}")
+        rec["dead_passes"], rec["dead_since"] = 0, None
+        rec["attempts"].append({"ts": t, "ok": ok, "verified": None})
+        rec["name"] = name
+        changed = True
+        write_json(paths.ledger, ledger)
+    if changed and not dry:
+        write_json(paths.ledger, ledger)
+    return 0
+
+
+# ---------------------------------------------------------------- hold / clear
+
+def valid_name(name):
+    return bool(name) and NAME_RE.match(name) is not None
+
+
+def cmd_hold(paths, name):
+    if not valid_name(name):
+        print(f"bad name {name!r}", file=sys.stderr)
+        return 2
+    os.makedirs(paths.hold, exist_ok=True)
+    open(os.path.join(paths.hold, name), "w").close()
+    Out(paths, True).log(f"{name}: hold set")
+    return 0
+
+
+def cmd_clear(paths, name):
+    if not valid_name(name):
+        print(f"bad name {name!r}", file=sys.stderr)
+        return 2
+    out = Out(paths, True)
+    ledger = read_json(paths.ledger, {})
+    ids = {e["id"] for e in load_keep(paths) if e.get("name") == name}
+    cleared = False
+    for key, rec in list(ledger.items()):
+        if rec.get("name") == name or key == name or key in ids:
+            del ledger[key]
+            cleared = True
+    if cleared:
+        write_json(paths.ledger, ledger)
+    hold = os.path.join(paths.hold, name)
+    if os.path.exists(hold):
+        os.remove(hold)
+        cleared = True
+    out.log(f"{name}: cleared (park/ledger/hold)" if cleared else f"{name}: nothing to clear")
+    return 0
+
+
+# ---------------------------------------------------------------- status
+
+def status_data(paths):
+    res = effective(paths)
+    cfg = res["effective"]
+    t = now()
+    rows = agents_rows()
+    ledger = read_json(paths.ledger, {})
+    keep = []
+    for e in candidates(paths, cfg) if not res["do_nothing"] else load_keep(paths):
+        cls, reason = classify(paths, e, rows)
+        rec = ledger.get(ledger_key(e), {})
+        keep.append({"id": e["id"], "name": e.get("name"), "model": e.get("model"),
+                     "class": cls, "reason": reason,
+                     "held": bool(valid_name(e.get("name") or "") and
+                                  os.path.exists(os.path.join(paths.hold, e["name"]))),
+                     "parked": bool(rec.get("parked")),
+                     "restarts_in_window": len(window_attempts(rec, cfg, t))})
+    return {"config": {k: res[k] for k in ("effective", "sources", "errors", "warnings",
+                                          "do_nothing", "host", "off", "config_path")},
+            "disabled_reason": off_reason(res, paths),
+            "keep_list": keep, "ledger": ledger, "restart": cfg["restart"],
+            "load1": load1()}
+
+
+def cmd_status(paths, as_json):
+    data = status_data(paths)
+    if as_json:
+        print(json.dumps(data, indent=2, sort_keys=True))
+        return 0
+    res = {k: data["config"][k] for k in data["config"]}
+    print(lifecycle_config.format_status(res))
+    print(f"\nsupervisor: {'DISABLED (' + data['disabled_reason'] + ')' if data['disabled_reason'] else 'active'}")
+    print("\nrestart section (effective):")
+    for k, v in data["restart"].items():
+        print(f"  restart.{k} = {json.dumps(v)}  [{data['config']['sources'].get('restart.' + k, 'default')}]")
+    print(f"  current 1-min load = {data['load1']:.2f}")
+    print("\nkeep-list:")
+    if not data["keep_list"]:
+        print("  (empty)")
+    for k in data["keep_list"]:
+        flags = "".join([" HELD" if k["held"] else "", " PARKED" if k["parked"] else ""])
+        print(f"  {k['name']} [{k['id']}] {k['class']} ({k['reason']}){flags} "
+              f"restarts_in_window={k['restarts_in_window']}")
+    print("\nledger:")
+    if not data["ledger"]:
+        print("  (empty)")
+    for key, rec in data["ledger"].items():
+        print(f"  {rec.get('name') or key}: parked={bool(rec.get('parked'))} "
+              f"attempts={len(rec.get('attempts', []))}")
+        for a in rec.get("attempts", []):
+            print(f"    {stamp(a['ts'])} ok={a.get('ok')} verified={a.get('verified')}")
+    return 0
+
+
+# ---------------------------------------------------------------- main
+
+def main(argv, home=None):
+    paths = Paths(home or os.path.expanduser("~"))
+    args = list(argv)
+    if "--status" in args:
+        return cmd_status(paths, "--json" in args)
+    for flag, fn in (("--hold", cmd_hold), ("--clear", cmd_clear)):
+        if flag in args:
+            n = args.index(flag)
+            if n + 1 >= len(args):
+                print(f"{flag} needs NAME", file=sys.stderr)
+                return 2
+            return fn(paths, args[n + 1])
+    if "--once" in args or "--dry-run" in args:
+        return run_pass(paths, dry_cli="--dry-run" in args)
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

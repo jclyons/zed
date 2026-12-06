@@ -66,7 +66,8 @@ pub fn defaults() -> Value {
             "window_min": 60,
             "backoff_s": [60, 300, 900],
             "verify_after_s": 90,
-            "load_gate": 12
+            "load_gate": 12,
+            "prefix_max_age_min": 60
         },
         "thread": {
             "poll_s": 5,
