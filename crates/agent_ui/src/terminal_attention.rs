@@ -183,6 +183,13 @@ pub struct TerminalAttention {
     /// that cannot read the file keeps the last value; an unattached or
     /// vanished thread drops it.
     derived: BTreeMap<String, Vec<String>>,
+    /// Consecutive polls a thread's badge source (job) was dead with no
+    /// successor (`badges.grace_polls`).
+    orphan_polls: BTreeMap<String, u32>,
+    /// Threads whose badge source is a successor job or a grace period this
+    /// poll: their badges survive the target session not being live (the
+    /// saved id is dead, which is exactly the case being healed).
+    heal_hold: BTreeSet<String>,
     /// Debounce state of the live stale marking (`terminal_lifecycle`).
     lifecycle: crate::terminal_lifecycle::Tracker,
 }
@@ -223,9 +230,41 @@ impl TerminalAttention {
     ) {
         let mut changed = false;
         for (id, badges) in derived {
-            let attached = self.threads.get(&id).is_some_and(|thread| thread.attached);
-            if attached && self.derived.get(&id) != Some(&badges) {
-                self.derived.insert(id, badges);
+            let attached = self.threads.get(&id).is_some_and(|thread| thread.attached)
+                || self.heal_hold.contains(&id);
+            if attached {
+                self.orphan_polls.remove(&id);
+                if self.derived.get(&id) != Some(&badges) {
+                    self.derived.insert(id, badges);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Threads whose badge source is dead with no successor this poll: their
+    /// last badges stay for `grace_polls` polls, then clear (the L1 stale
+    /// marking says the thread is detached).
+    /// Set before [`Self::apply_with_running`] each poll (see `heal_hold`).
+    pub fn set_heal_hold(&mut self, hold: BTreeSet<String>) {
+        self.heal_hold = hold;
+    }
+
+    pub fn apply_orphans(
+        &mut self,
+        orphans: &BTreeSet<String>,
+        grace_polls: u32,
+        cx: &mut Context<Self>,
+    ) {
+        self.orphan_polls.retain(|id, _| orphans.contains(id));
+        let mut changed = false;
+        for id in orphans {
+            let count = self.orphan_polls.entry(id.clone()).or_insert(0);
+            *count = count.saturating_add(1);
+            if *count > grace_polls && self.derived.remove(id).is_some() {
                 changed = true;
             }
         }
@@ -367,8 +406,9 @@ impl TerminalAttention {
             }
         };
         let before = self.derived.len();
-        self.derived
-            .retain(|id, _| next.get(id).is_some_and(|thread| thread.attached));
+        self.derived.retain(|id, _| {
+            self.heal_hold.contains(id) || next.get(id).is_some_and(|thread| thread.attached)
+        });
         if next != self.threads || self.derived.len() != before {
             self.threads = next;
             cx.notify();
@@ -589,10 +629,12 @@ pub(crate) async fn poll_threads(
         return;
     }
     let need_fetch = should_poll(&targets);
+    let lifecycle = cx.update(|cx| crate::lifecycle_config::settings(cx));
+    let (heal, grace_polls) = (lifecycle.badges_heal, lifecycle.badges_grace_polls);
     let local_targets = targets.clone();
     let lifecycle_dir = jobs_dir.clone();
     let reattach_targets = targets.clone();
-    let (json, running, foreground, jobs, derived, classes, facts) = cx
+    let (json, running, foreground, jobs, derived, orphans, healed, classes, facts) = cx
         .background_executor()
         .spawn(async move {
             let json = if need_fetch {
@@ -614,19 +656,53 @@ pub(crate) async fn poll_threads(
                 })
                 .collect();
             let mut derived = BTreeMap::new();
+            let mut orphans = BTreeSet::new();
+            let mut healed = BTreeSet::new();
             let jobs = jobs_dir.map(|dir| {
                 let mut jobs = BTreeMap::new();
                 for (thread, target) in &local_targets {
                     let id = json
                         .as_deref()
                         .and_then(|json| find_session_id(json, target));
-                    let Some(job) = id.and_then(|id| JobState::read(&dir, &id)) else {
+                    let job = id.as_deref().and_then(|id| JobState::read(&dir, id));
+                    if let Some(job) = job.as_ref() {
+                        if let Some(state) = job_session_state(job) {
+                            jobs.insert(thread.clone(), state);
+                        }
+                    }
+                    if !heal {
+                        if let Some(job) = &job {
+                            derived.insert(thread.clone(), derive_badges(job));
+                        }
+                        continue;
+                    }
+                    // A live target is untouched; a dead one (missing,
+                    // ended, no state) follows its successor job.
+                    if let Some(job) = job.as_ref().filter(|job| crate::badge_heal::is_usable(job))
+                    {
+                        derived.insert(thread.clone(), derive_badges(job));
+                        continue;
+                    }
+                    // CLI failed: nothing is known, so nothing is cleared.
+                    let Some(json) = json.as_deref() else {
                         continue;
                     };
-                    if let Some(state) = job_session_state(&job) {
-                        jobs.insert(thread.clone(), state);
+                    let dead_id = id.unwrap_or_else(|| target.clone());
+                    let dead = job.or_else(|| JobState::read(&dir, &dead_id));
+                    match crate::badge_heal::resolve_successor(
+                        &dir,
+                        Some(json),
+                        &dead_id,
+                        dead.as_ref(),
+                    ) {
+                        Some((_, successor)) => {
+                            healed.insert(thread.clone());
+                            derived.insert(thread.clone(), derive_badges(&successor));
+                        }
+                        None => {
+                            orphans.insert(thread.clone());
+                        }
                     }
-                    derived.insert(thread.clone(), derive_badges(&job));
                 }
                 jobs
             });
@@ -651,11 +727,14 @@ pub(crate) async fn poll_threads(
                 &local_targets,
                 &mut classes,
             );
-            (json, running, foreground, jobs, derived, classes, facts)
+            (
+                json, running, foreground, jobs, derived, orphans, healed, classes, facts,
+            )
         })
         .await;
     cx.update(|cx| {
         this.update(cx, |this, cx| {
+            this.set_heal_hold(healed.union(&orphans).cloned().collect());
             this.apply_with_running(
                 &targets,
                 &remote,
@@ -665,6 +744,7 @@ pub(crate) async fn poll_threads(
                 cx,
             );
             this.apply_derived(derived, cx);
+            this.apply_orphans(&orphans, grace_polls, cx);
         });
         let revived = crate::terminal_lifecycle::apply(this, &classes, cx);
         crate::terminal_reattach::apply(
@@ -1436,5 +1516,184 @@ mod tests {
             badges_of(&["bg", "opus", "mine"])
         );
         assert!(cx.update(|cx| thread_badges("other", cx)).is_empty());
+    }
+
+    // ---- CPZED-BADGE-HEAL: badges follow the resumed session. All of these
+    // use a temp HOME (lifecycle config) and a temp jobs dir, never ~/.claude.
+
+    fn install_config(cx: &mut gpui::TestAppContext, json: &str) -> tempfile::TempDir {
+        let home = tempfile::tempdir().unwrap();
+        let path = crate::lifecycle_config::config_path(home.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, json).unwrap();
+        cx.update(|cx| crate::lifecycle_config::install_for_test(home.path(), cx));
+        home
+    }
+
+    /// One poll of thread `t1` (attach target `dead0001`) against `agents`.
+    async fn poll_heal(
+        store: &Entity<TerminalAttention>,
+        jobs: &std::path::Path,
+        agents: &'static str,
+        cx: &mut gpui::AsyncApp,
+    ) {
+        let threads = AttachThreads {
+            local: [("t1".to_string(), "dead0001".to_string())].into(),
+            remote: BTreeSet::new(),
+            typed: [("t1".to_string(), "dead0001".to_string())].into(),
+        };
+        let probe: ForegroundProbe = Some(Box::new(|| {
+            Some(vec!["claude".into(), "attach".into(), "dead0001".into()])
+        }));
+        poll_threads(
+            store,
+            threads,
+            vec![("t1".to_string(), probe)],
+            Some(jobs.to_path_buf()),
+            move || Some(agents.to_string()),
+            cx,
+        )
+        .await
+    }
+
+    const DEAD_JOB: &str = r#"{"state":"stopped","name":"mgr","sessionId":"S1","template":"bg","respawnFlags":["--model","opus"]}"#;
+
+    fn badges_now(store: &Entity<TerminalAttention>, cx: &mut gpui::TestAppContext) -> Vec<String> {
+        store.read_with(cx, |s, _| s.derived_badges("t1"))
+    }
+
+    #[gpui::test]
+    async fn heal_follows_resume_link_then_name_and_updates_on_id_change(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _home = install_config(cx, r#"{"version":1}"#);
+        let store = cx.update(|cx| TerminalAttention::init(cx));
+        let jobs = tempfile::tempdir().unwrap();
+        let mut async_cx = cx.to_async();
+        write_job(jobs.path(), "dead0001", DEAD_JOB);
+        // Resumed copy, linked by resumeSessionId.
+        write_job(
+            jobs.path(),
+            "link0002",
+            r#"{"state":"working","name":"other","resumeSessionId":"S1","template":"bg","respawnFlags":["--model","sonnet"],"updatedAt":"2026-12-06T10:00:00Z"}"#,
+        );
+        poll_heal(&store, jobs.path(), "[]", &mut async_cx).await;
+        assert_eq!(badges_now(&store, cx), badges_of(&["sonnet", "bg"]));
+        // The user resumes again: a newer copy by name suffix wins the next
+        // poll only when no link exists; remove the link, add " (2)".
+        std::fs::remove_dir_all(jobs.path().join("link0002")).unwrap();
+        write_job(
+            jobs.path(),
+            "copy0003",
+            r#"{"state":"working","name":"mgr (2)","template":"fg","respawnFlags":["--model","haiku"],"updatedAt":"2026-12-06T11:00:00Z"}"#,
+        );
+        poll_heal(&store, jobs.path(), "[]", &mut async_cx).await;
+        assert_eq!(badges_now(&store, cx), badges_of(&["haiku", "fg"]));
+        // Two same-name candidates: newest wins.
+        write_job(
+            jobs.path(),
+            "same0004",
+            r#"{"state":"working","name":"mgr","template":"bg","respawnFlags":["--model","fable"],"updatedAt":"2026-12-06T12:00:00Z"}"#,
+        );
+        poll_heal(&store, jobs.path(), "[]", &mut async_cx).await;
+        assert_eq!(badges_now(&store, cx), badges_of(&["fable", "bg"]));
+    }
+
+    #[gpui::test]
+    async fn heal_keeps_last_badges_for_grace_polls_then_clears(cx: &mut gpui::TestAppContext) {
+        let _home = install_config(cx, r#"{"version":1,"badges":{"grace_polls":2}}"#);
+        let store = cx.update(|cx| TerminalAttention::init(cx));
+        let jobs = tempfile::tempdir().unwrap();
+        let mut async_cx = cx.to_async();
+        // Live target first.
+        write_job(
+            jobs.path(),
+            "dead0001",
+            r#"{"state":"working","name":"mgr","template":"bg","respawnFlags":["--model","opus"]}"#,
+        );
+        const LIVE: &str = r#"[{"id":"dead0001","sessionId":"x","name":"mgr","state":"working"}]"#;
+        poll_heal(&store, jobs.path(), LIVE, &mut async_cx).await;
+        assert_eq!(badges_now(&store, cx), badges_of(&["opus", "bg"]));
+        // The session becomes interactive: no job, nothing live, no successor.
+        std::fs::remove_dir_all(jobs.path().join("dead0001")).unwrap();
+        poll_heal(&store, jobs.path(), "[]", &mut async_cx).await;
+        assert_eq!(badges_now(&store, cx), badges_of(&["opus", "bg"]));
+        poll_heal(&store, jobs.path(), "[]", &mut async_cx).await;
+        assert_eq!(badges_now(&store, cx), badges_of(&["opus", "bg"]));
+        poll_heal(&store, jobs.path(), "[]", &mut async_cx).await;
+        assert!(badges_now(&store, cx).is_empty());
+    }
+
+    #[gpui::test]
+    async fn heal_leaves_a_live_target_alone(cx: &mut gpui::TestAppContext) {
+        let _home = install_config(cx, r#"{"version":1}"#);
+        let store = cx.update(|cx| TerminalAttention::init(cx));
+        let jobs = tempfile::tempdir().unwrap();
+        let mut async_cx = cx.to_async();
+        write_job(
+            jobs.path(),
+            "dead0001",
+            r#"{"state":"working","name":"mgr","template":"bg","respawnFlags":["--model","opus"]}"#,
+        );
+        write_job(
+            jobs.path(),
+            "newer002",
+            r#"{"state":"working","name":"mgr (2)","template":"fg","respawnFlags":["--model","haiku"],"updatedAt":"2099-01-01T00:00:00Z"}"#,
+        );
+        const LIVE: &str = r#"[{"id":"dead0001","sessionId":"x","name":"mgr","state":"working"}]"#;
+        poll_heal(&store, jobs.path(), LIVE, &mut async_cx).await;
+        assert_eq!(badges_now(&store, cx), badges_of(&["opus", "bg"]));
+    }
+
+    #[gpui::test]
+    async fn heal_false_keeps_the_old_behaviour(cx: &mut gpui::TestAppContext) {
+        let _home = install_config(
+            cx,
+            r#"{"version":1,"badges":{"heal":false,"grace_polls":0}}"#,
+        );
+        let store = cx.update(|cx| TerminalAttention::init(cx));
+        let jobs = tempfile::tempdir().unwrap();
+        let mut async_cx = cx.to_async();
+        write_job(jobs.path(), "dead0001", DEAD_JOB);
+        write_job(
+            jobs.path(),
+            "link0002",
+            r#"{"state":"working","name":"mgr (2)","resumeSessionId":"S1","template":"fg"}"#,
+        );
+        const LIVE: &str = r#"[{"id":"dead0001","sessionId":"x","name":"mgr","state":"working"}]"#;
+        poll_heal(&store, jobs.path(), LIVE, &mut async_cx).await;
+        // The target's own file (even though stopped) is used, no successor.
+        assert_eq!(badges_now(&store, cx), badges_of(&["opus", "bg"]));
+        // File gone: kept forever, never cleared.
+        std::fs::remove_dir_all(jobs.path().join("dead0001")).unwrap();
+        for _ in 0..3 {
+            poll_heal(&store, jobs.path(), LIVE, &mut async_cx).await;
+        }
+        assert_eq!(badges_now(&store, cx), badges_of(&["opus", "bg"]));
+    }
+
+    /// `done` is a live idle session: a done target with an intact job file
+    /// keeps its own badges, even with a newer same-name job around.
+    #[gpui::test]
+    async fn heal_leaves_a_done_target_alone(cx: &mut gpui::TestAppContext) {
+        let _home = install_config(cx, r#"{"version":1,"badges":{"grace_polls":0}}"#);
+        let store = cx.update(|cx| TerminalAttention::init(cx));
+        let jobs = tempfile::tempdir().unwrap();
+        let mut async_cx = cx.to_async();
+        write_job(
+            jobs.path(),
+            "dead0001",
+            r#"{"state":"done","name":"mgr","sessionId":"S1","resumeSessionId":"S1","template":"bg","respawnFlags":["--model","opus"]}"#,
+        );
+        write_job(
+            jobs.path(),
+            "newer002",
+            r#"{"state":"done","name":"mgr (2)","sessionId":"S2","resumeSessionId":"S2","template":"fg","respawnFlags":["--model","haiku"],"updatedAt":"2099-01-01T00:00:00Z"}"#,
+        );
+        const LIVE: &str = r#"[{"id":"dead0001","sessionId":"S1","name":"mgr","state":"done"}]"#;
+        for _ in 0..3 {
+            poll_heal(&store, jobs.path(), LIVE, &mut async_cx).await;
+            assert_eq!(badges_now(&store, cx), badges_of(&["opus", "bg"]));
+        }
     }
 }

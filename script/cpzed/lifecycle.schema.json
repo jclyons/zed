@@ -256,6 +256,21 @@
         }
       }
     },
+    "badges": {
+      "type": "object",
+      "properties": {
+        "heal": {
+          "type": "boolean",
+          "default": true
+        },
+        "grace_polls": {
+          "type": "integer",
+          "default": 3,
+          "minimum": 0,
+          "maximum": 1000
+        }
+      }
+    },
     "stale_marker": {
       "type": "string",
       "enum": [
