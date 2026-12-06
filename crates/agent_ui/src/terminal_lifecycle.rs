@@ -584,7 +584,10 @@ mod tests {
         write_config(r#"{"enabled":false}"#);
         cx.update(crate::lifecycle_config::reload_for_test);
         poll(LIVE).await;
-        assert!(stale(cx), "disabled: a live session does not clear the mark");
+        assert!(
+            stale(cx),
+            "disabled: a live session does not clear the mark"
+        );
         // Enabled again (back to defaults): live clears at once.
         write_config("{}");
         cx.update(crate::lifecycle_config::reload_for_test);

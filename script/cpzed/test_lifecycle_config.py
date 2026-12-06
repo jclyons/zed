@@ -90,6 +90,27 @@ class Precedence(Base):
         self.assertEqual(res["effective"]["thread"]["poll_s"], 7)
 
 
+class Merge(Base):
+    def test_machines_and_hosts_merge_over_defaults(self):
+        self.write({"hosts": {"box": "box.local"},
+                    "machines": {"box": {"thread": {"poll_s": 7}}, "mbp": {"restart": {"max_restarts": 5}}}})
+        mbp = lc.load(self.home, MBP)
+        self.assertFalse(mbp["effective"]["restart"]["enabled"])  # default survives
+        self.assertFalse(mbp["effective"]["supervisor"]["enabled"])
+        self.assertEqual(mbp["effective"]["restart"]["max_restarts"], 5)
+        self.assertEqual(mbp["effective"]["hosts"]["studio"], STUDIO)
+        self.assertEqual(mbp["effective"]["hosts"]["box"], "box.local")
+        self.assertEqual(mbp["sources"]["hosts"], "file")
+        self.assertEqual(lc.load(self.home, "box")["effective"]["thread"]["poll_s"], 7)
+
+    def test_version_must_be_the_integer_one(self):
+        for text in ('{"version": 1.0}', '{"version": true}', '{"version": "1"}', '{"version": 0}'):
+            self.write(text)
+            self.assertTrue(lc.load(self.home, STUDIO)["do_nothing"], text)
+        self.write('{"version": 1}')
+        self.assertFalse(lc.load(self.home, STUDIO)["do_nothing"])
+
+
 class Validation(Base):
     def test_bad_value_falls_back_and_is_listed(self):
         self.write({"thread": {"poll_s": "fast", "stale_debounce_polls": 4},

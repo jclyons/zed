@@ -42,6 +42,20 @@ def _is_int(v):
     return isinstance(v, int) and not isinstance(v, bool)
 
 
+def _is_version_one(v):
+    """Strictly the integer 1 (not 1.0, not True): the Rust loader agrees."""
+    return _is_int(v) and v == SUPPORTED_VERSION
+
+
+def deep_merge(base, over):
+    """Merge `over` into `base`: dicts recursively, everything else replaced."""
+    if isinstance(base, dict) and isinstance(over, dict):
+        for k, v in over.items():
+            base[k] = deep_merge(base[k], v) if k in base else copy.deepcopy(v)
+        return base
+    return copy.deepcopy(over)
+
+
 def check_value(node, value, path):
     """Return an error string for `value` against a leaf/array/map node, or None."""
     t = node.get("type")
@@ -180,7 +194,7 @@ def load(home, hostname=None, schema=None):
     except OSError as e:
         errors.append(f"{path}: unreadable ({e}); doing nothing")
         result["do_nothing"] = True
-    file_layer, machines = {}, effective["machines"]
+    file_layer, machines, hosts_from_file = {}, effective["machines"], None
     if raw is not None:
         try:
             doc = json.loads(raw.decode("utf-8"))
@@ -190,18 +204,21 @@ def load(home, hostname=None, schema=None):
             errors.append(f"{path}: unparsable ({e}); doing nothing")
             result["do_nothing"] = True
             doc = None
-        if doc is not None and doc.get("version", SUPPORTED_VERSION) != SUPPORTED_VERSION:
+        if doc is not None and not _is_version_one(doc.get("version", SUPPORTED_VERSION)):
             errors.append(f"{path}: unknown version {doc.get('version')!r} (supported: {SUPPORTED_VERSION}); doing nothing")
             result["do_nothing"] = True
             doc = None
         if doc is not None:
             file_layer = validate_layer(schema, doc, "", errors, warnings, skip=("machines",))
+            # `hosts` and `machines` MERGE over the defaults.
+            if "hosts" in file_layer:
+                hosts_from_file = deep_merge(effective["hosts"], file_layer.pop("hosts"))
             if "machines" in doc:
                 err = check_value(schema["properties"]["machines"], doc["machines"], "machines")
                 if err:
                     errors.append(err)
                 else:
-                    machines = doc["machines"]
+                    machines = deep_merge(machines, doc["machines"])
                     sources["machines"] = "file"
     if result["do_nothing"]:
         effective = schema_defaults(schema)
@@ -210,6 +227,9 @@ def load(home, hostname=None, schema=None):
     else:
         _overlay(effective, sources, file_layer, "file")
         effective["machines"] = machines
+        if hosts_from_file is not None:
+            effective["hosts"] = hosts_from_file
+            sources["hosts"] = "file"
         host = match_host(effective["hosts"], hostname)
         result["host"] = host
         if host and isinstance(machines.get(host), dict):

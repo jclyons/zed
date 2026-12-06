@@ -125,8 +125,9 @@ fn is_integer(value: &Value) -> bool {
 /// Error text for `value` against a leaf/array/map schema node, if invalid.
 fn check_value(node: &Value, value: &Value, path: &str) -> Option<String> {
     match node.get("type").and_then(Value::as_str) {
-        Some("boolean") => (!value.is_boolean())
-            .then(|| format!("{path}: expected boolean, got {value}")),
+        Some("boolean") => {
+            (!value.is_boolean()).then(|| format!("{path}: expected boolean, got {value}"))
+        }
         Some("integer") => {
             if !is_integer(value) {
                 return Some(format!("{path}: expected integer, got {value}"));
@@ -250,7 +251,8 @@ fn overlay(
         } else {
             format!("{prefix}.{key}")
         };
-        if let (Some(layer_map), Some(Value::Object(base_map))) = (value.as_object(), base.get_mut(key))
+        if let (Some(layer_map), Some(Value::Object(base_map))) =
+            (value.as_object(), base.get_mut(key))
             && full != "hosts"
         {
             overlay(base_map, sources, layer_map, source, &full);
@@ -262,6 +264,23 @@ fn overlay(
             let nested = format!("{full}.");
             sources.retain(|key, _| !key.starts_with(&nested));
         }
+    }
+}
+
+/// Merge `over` into `base`: objects recursively, everything else replaced.
+fn deep_merge(base: &mut Value, over: &Value) {
+    match (base, over) {
+        (Value::Object(base), Value::Object(over)) => {
+            for (key, value) in over {
+                match base.get_mut(key) {
+                    Some(existing) => deep_merge(existing, value),
+                    None => {
+                        base.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        }
+        (base, over) => *base = over.clone(),
     }
 }
 
@@ -293,9 +312,10 @@ pub fn match_host(hosts: &Value, hostname: &str) -> Option<String> {
     if want.is_empty() {
         return None;
     }
-    hosts.as_object()?.iter().find_map(|(name, value)| {
-        (normalize_host(value.as_str()?) == want).then(|| name.clone())
-    })
+    hosts
+        .as_object()?
+        .iter()
+        .find_map(|(name, value)| (normalize_host(value.as_str()?) == want).then(|| name.clone()))
 }
 
 /// One load of the config: every effective value with its source.
@@ -326,6 +346,7 @@ pub fn load(home: &Path, hostname: &str) -> Loaded {
     let mut file_layer = Map::new();
     let mut machines = effective["machines"].clone();
     let mut machines_from_file = false;
+    let mut hosts_from_file: Option<Value> = None;
 
     match std::fs::read(&path) {
         Ok(raw) => {
@@ -340,24 +361,47 @@ pub fn load(home: &Path, hostname: &str) -> Loaded {
                 });
             match doc {
                 Err(error) => {
-                    errors.push(format!("{}: unparsable ({error}); doing nothing", path.display()));
+                    errors.push(format!(
+                        "{}: unparsable ({error}); doing nothing",
+                        path.display()
+                    ));
                     unusable = true;
                 }
                 Ok(doc) => {
-                    let version = doc.get("version").cloned().unwrap_or(json!(SUPPORTED_VERSION));
-                    if version != json!(SUPPORTED_VERSION) {
+                    let version = doc
+                        .get("version")
+                        .cloned()
+                        .unwrap_or(json!(SUPPORTED_VERSION));
+                    // Strictly the integer 1 (not 1.0, not true): the Python loader agrees.
+                    if version.as_i64() != Some(SUPPORTED_VERSION) {
                         errors.push(format!(
                             "{}: unknown version {version} (supported: {SUPPORTED_VERSION}); doing nothing",
                             path.display()
                         ));
                         unusable = true;
                     } else {
-                        file_layer = validate_layer(&schema, &doc, "", &mut errors, &mut warnings, &["machines"]);
+                        file_layer = validate_layer(
+                            &schema,
+                            &doc,
+                            "",
+                            &mut errors,
+                            &mut warnings,
+                            &["machines"],
+                        );
+                        // `hosts` and `machines` MERGE over the defaults (the
+                        // default `machines.mbp` restart-disable survives a
+                        // file that only adds other entries).
+                        if let Some(value) = file_layer.remove("hosts") {
+                            let mut merged = effective["hosts"].clone();
+                            deep_merge(&mut merged, &value);
+                            hosts_from_file = Some(merged);
+                        }
                         if let Some(value) = doc.get("machines") {
-                            match check_value(&schema["properties"]["machines"], value, "machines") {
+                            match check_value(&schema["properties"]["machines"], value, "machines")
+                            {
                                 Some(error) => errors.push(error),
                                 None => {
-                                    machines = value.clone();
+                                    deep_merge(&mut machines, value);
                                     machines_from_file = true;
                                 }
                             }
@@ -368,7 +412,10 @@ pub fn load(home: &Path, hostname: &str) -> Loaded {
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
-            errors.push(format!("{}: unreadable ({error}); doing nothing", path.display()));
+            errors.push(format!(
+                "{}: unreadable ({error}); doing nothing",
+                path.display()
+            ));
             unusable = true;
         }
     }
@@ -377,6 +424,7 @@ pub fn load(home: &Path, hostname: &str) -> Loaded {
         effective = schema_defaults(&schema);
         machines = effective["machines"].clone();
         machines_from_file = false;
+        hosts_from_file = None;
         file_layer.clear();
     }
     let mut leaves = Vec::new();
@@ -390,6 +438,10 @@ pub fn load(home: &Path, hostname: &str) -> Loaded {
         base.insert("machines".into(), machines.clone());
         if machines_from_file {
             sources.insert("machines".into(), "file".into());
+        }
+        if let Some(hosts) = hosts_from_file {
+            base.insert("hosts".into(), hosts);
+            sources.insert("hosts".into(), "file".into());
         }
         host = match_host(&effective["hosts"], hostname);
         if let Some(name) = &host
@@ -487,7 +539,7 @@ pub struct LifecycleConfig {
     home: PathBuf,
     hostname: Option<String>,
     /// `None` until the first load.
-    seen: Option<Option<Stamp>>,
+    seen: Option<(Option<Stamp>, bool)>,
     last_good: Option<Loaded>,
     settings: Settings,
 }
@@ -511,7 +563,11 @@ impl LifecycleConfig {
     /// Reload when the file changed since the last look (or on the first
     /// call). Returns whether a load happened. Blocking: call off the UI thread.
     pub fn refresh(&mut self) -> bool {
-        let now = stamp(&config_path(&self.home));
+        // The OFF file is re-checked on every refresh, not only the config's stamp.
+        let now = (
+            stamp(&config_path(&self.home)),
+            off_path(&self.home).exists(),
+        );
         if self.seen == Some(now) {
             return false;
         }
@@ -522,10 +578,7 @@ impl LifecycleConfig {
 
     /// Load unconditionally (the fs watcher fired).
     pub fn reload(&mut self) {
-        let hostname = self
-            .hostname
-            .get_or_insert_with(own_hostname)
-            .clone();
+        let hostname = self.hostname.get_or_insert_with(own_hostname).clone();
         let loaded = load(&self.home, &hostname);
         let shown = if loaded.unusable {
             // Keep the last good config; defaults when there never was one.
@@ -582,8 +635,8 @@ fn write_effective(home: &Path, loaded: &Loaded) -> std::io::Result<()> {
 }
 
 fn own_hostname() -> String {
-    std::process::Command::new("hostname")
-        .output()
+    // Blocking is fine: only called from the background refresh.
+    futures::executor::block_on(util::command::new_command("hostname").output())
         .ok()
         .and_then(|out| String::from_utf8(out.stdout).ok())
         .map(|name| name.trim().to_string())
@@ -624,8 +677,10 @@ pub fn settings(cx: &App) -> Settings {
 
 /// Re-stat the file and reload on change (background), then the settings.
 pub async fn refresh(cx: &mut AsyncApp) -> Settings {
-    let Some(config) = cx.update(|cx| cx.try_global::<GlobalLifecycleConfig>().map(|g| g.0.clone()))
-    else {
+    let Some(config) = cx.update(|cx| {
+        cx.try_global::<GlobalLifecycleConfig>()
+            .map(|g| g.0.clone())
+    }) else {
         return Settings::default();
     };
     cx.background_executor()
@@ -713,7 +768,10 @@ mod tests {
     #[test]
     fn file_over_default() {
         let home = home();
-        write(home.path(), r#"{"version":1,"thread":{"poll_s":9},"dry_run":true}"#);
+        write(
+            home.path(),
+            r#"{"version":1,"thread":{"poll_s":9},"dry_run":true}"#,
+        );
         let loaded = load(home.path(), STUDIO);
         assert_eq!(loaded.effective["thread"]["poll_s"], 9);
         assert_eq!(loaded.sources["thread.poll_s"], "file");
@@ -740,7 +798,10 @@ mod tests {
         assert_eq!(other.host, None);
         assert_eq!(other.effective["thread"]["poll_s"], 9);
         // Case and the `.local` suffix do not matter.
-        assert_eq!(load(home.path(), "JONATHANS-MACBOOK-PRO").host.as_deref(), Some("mbp"));
+        assert_eq!(
+            load(home.path(), "JONATHANS-MACBOOK-PRO").host.as_deref(),
+            Some("mbp")
+        );
     }
 
     #[test]
@@ -819,13 +880,22 @@ mod tests {
         );
         let loaded = load(home.path(), STUDIO);
         assert_eq!(loaded.effective["thread"]["poll_s"], 9);
-        assert!(loaded.errors.iter().any(|e| e.contains("machines.studio.thread.poll_s")));
+        assert!(
+            loaded
+                .errors
+                .iter()
+                .any(|e| e.contains("machines.studio.thread.poll_s"))
+        );
     }
 
     #[test]
     fn unparsable_or_unknown_version_is_unusable() {
         let home = home();
-        for text in ["{ not json", "[1,2]", r#"{"version":2,"thread":{"poll_s":9}}"#] {
+        for text in [
+            "{ not json",
+            "[1,2]",
+            r#"{"version":2,"thread":{"poll_s":9}}"#,
+        ] {
             write(home.path(), text);
             let loaded = load(home.path(), STUDIO);
             assert!(loaded.unusable, "{text}");
@@ -853,7 +923,10 @@ mod tests {
         assert!(config.refresh());
         assert_eq!(config.settings(), Settings::default());
         // Good file.
-        write(home.path(), r#"{"thread":{"poll_s":9,"stale_debounce_polls":3}}"#);
+        write(
+            home.path(),
+            r#"{"thread":{"poll_s":9,"stale_debounce_polls":3}}"#,
+        );
         assert!(config.refresh());
         assert_eq!(config.settings().poll, Duration::from_secs(9));
         // Garbage again: last good kept, error recorded.
@@ -870,6 +943,63 @@ mod tests {
         std::fs::remove_file(config_path(home.path())).unwrap();
         assert!(config.refresh());
         assert_eq!(config.settings(), Settings::default());
+    }
+
+    /// Creating or removing the OFF file takes effect on the next refresh even
+    /// though lifecycle.json itself did not change.
+    #[test]
+    fn off_file_is_rechecked_on_every_refresh() {
+        let home = home();
+        let mut config = LifecycleConfig::new(home.path().to_path_buf(), Some(STUDIO.into()));
+        write(home.path(), "{}");
+        config.refresh();
+        assert!(config.settings().enabled);
+        assert!(!config.refresh());
+        off(home.path());
+        assert!(config.refresh());
+        assert!(!config.settings().enabled);
+        std::fs::remove_file(off_path(home.path())).unwrap();
+        assert!(config.refresh());
+        assert!(config.settings().enabled);
+    }
+
+    /// A file with `machines` / `hosts` merges over the defaults: the default
+    /// MBP restart-disable survives, and the default hosts stay.
+    #[test]
+    fn machines_and_hosts_merge_over_defaults() {
+        let home = home();
+        write(
+            home.path(),
+            r#"{"hosts":{"box":"box.local"},
+                "machines":{"box":{"thread":{"poll_s":7}},"mbp":{"restart":{"max_restarts":5}}}}"#,
+        );
+        let mbp = load(home.path(), MBP);
+        assert_eq!(
+            mbp.effective["restart"]["enabled"], false,
+            "default survives"
+        );
+        assert_eq!(mbp.effective["supervisor"]["enabled"], false);
+        assert_eq!(mbp.effective["restart"]["max_restarts"], 5);
+        assert_eq!(mbp.effective["hosts"]["studio"], STUDIO);
+        assert_eq!(mbp.effective["hosts"]["box"], "box.local");
+        assert_eq!(mbp.sources["hosts"], "file");
+        assert_eq!(load(home.path(), "box").effective["thread"]["poll_s"], 7);
+    }
+
+    #[test]
+    fn version_must_be_the_integer_one() {
+        let home = home();
+        for text in [
+            r#"{"version":1.0}"#,
+            r#"{"version":true}"#,
+            r#"{"version":"1"}"#,
+            r#"{"version":0}"#,
+        ] {
+            write(home.path(), text);
+            assert!(load(home.path(), STUDIO).unusable, "{text}");
+        }
+        write(home.path(), r#"{"version":1}"#);
+        assert!(!load(home.path(), STUDIO).unusable);
     }
 
     #[test]
