@@ -2443,6 +2443,43 @@ impl AgentPanel {
         cx.notify();
     }
 
+    /// CPZed (L2): type `command` + Enter into the EXISTING PTY of an open
+    /// thread (the same input path #16 uses at restore). The caller has
+    /// already checked that the shell is in the foreground. `false`: this
+    /// panel has no such PTY terminal.
+    pub(crate) fn reattach_terminal(
+        &mut self,
+        terminal_id: TerminalId,
+        command: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(terminal) = self.terminals.get(&terminal_id) else {
+            return false;
+        };
+        let terminal = terminal.view.read(cx).terminal().clone();
+        if !terminal.read(cx).is_pty() {
+            return false;
+        }
+        let input = Self::terminal_init_command_input(command.to_string());
+        terminal.update(cx, |terminal, _| terminal.write_init_command(input));
+        true
+    }
+
+    /// CPZed (L2): close a thread whose session was deliberately stopped
+    /// (`thread.on_stopped = close`), like the sidebar's close.
+    pub(crate) fn close_stopped_terminal(
+        &mut self,
+        terminal_id: TerminalId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.has_terminal(terminal_id) {
+            return false;
+        }
+        self.close_terminal_without_activating_draft(terminal_id, window, cx);
+        true
+    }
+
     fn create_terminal_shell(
         &mut self,
         working_directory: Option<PathBuf>,

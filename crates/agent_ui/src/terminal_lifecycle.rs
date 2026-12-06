@@ -172,16 +172,17 @@ pub fn apply(
     tracker: &Entity<crate::terminal_attention::TerminalAttention>,
     classes: &BTreeMap<String, Class>,
     cx: &mut App,
-) {
+) -> Vec<String> {
     // CPZed LC: `enabled` is the master switch (nothing is marked or cleared);
-    // `dry_run` only matters to reattach/restart (L2/L3), marking stays on;
-    // `on_stopped = close` has no close action yet, so it marks like `marker`.
+    // `dry_run` keeps marking on but suppresses reattach (L2) and the close of
+    // a stopped thread (`on_stopped = close`, otherwise it marks like `marker`).
+    // Returns the threads that went from stale (not stopped) to live now.
     let settings = crate::lifecycle_config::settings(cx);
     if !settings.enabled {
-        return;
+        return Vec::new();
     }
     let Some(restore) = TerminalRestoreStore::try_global(cx) else {
-        return;
+        return Vec::new();
     };
     let states: BTreeMap<String, TerminalRestoreState> = classes
         .keys()
@@ -203,7 +204,14 @@ pub fn apply(
             }
         }
     });
+    let mut revived = Vec::new();
     for (thread, state, marker) in changes {
+        if marker == Marker::Live && state.stale && !state.stopped {
+            revived.push(thread.clone());
+        }
+        let close = marker == Marker::Stopped
+            && settings.on_stopped == crate::lifecycle_config::OnStopped::Close
+            && !settings.dry_run;
         restore.update(cx, |store, cx| {
             store.set(
                 &thread,
@@ -215,8 +223,52 @@ pub fn apply(
                 cx,
             )
         });
+        if close {
+            close_thread(&thread, cx);
+            continue;
+        }
         retitle(&thread, marker, cx);
         sync_panels(&thread, marker, cx);
+    }
+    revived
+}
+
+/// `thread.on_stopped = close`: close the thread of a deliberately stopped
+/// session (the standing close-on-end rule), through its owning window like
+/// the sidebar close, and drop its metadata row (idempotent; also covers a
+/// thread of a closed workspace, as `--agent-close` does).
+fn close_thread(thread: &str, cx: &mut App) {
+    let Ok(id) = crate::agent_panel::TerminalId::from_key_string(thread) else {
+        return;
+    };
+    if let Some(state) = workspace::AppState::try_global(cx) {
+        let targets: Vec<_> = state
+            .workspace_store
+            .read(cx)
+            .workspaces_with_windows()
+            .map(|(window, workspace)| (window, workspace.clone()))
+            .collect();
+        for (window, workspace) in targets {
+            let Some(panel) = workspace
+                .upgrade()
+                .and_then(|workspace| workspace.read(cx).panel::<AgentPanel>(cx))
+            else {
+                continue;
+            };
+            if !panel.read(cx).has_terminal(id) {
+                continue;
+            }
+            window
+                .update(cx, |_, window, cx| {
+                    panel.update(cx, |panel, cx| {
+                        panel.close_stopped_terminal(id, window, cx);
+                    })
+                })
+                .ok();
+        }
+    }
+    if let Some(store) = TerminalThreadMetadataStore::try_global(cx) {
+        store.update(cx, |store, cx| store.delete(id, cx));
     }
 }
 
@@ -409,7 +461,14 @@ mod tests {
     #[gpui::test]
     async fn polls_mark_clear_and_ignore_unknown(cx: &mut TestAppContext) {
         let db = db::kvp::KeyValueStore::open_test_db("terminal_lifecycle_poll").await;
+        // `on_stopped = marker` keeps the stopped thread to look at (the
+        // default, `close`, is tested below). Temp HOME only.
+        let home = tempfile::tempdir().unwrap();
+        let config = crate::lifecycle_config::config_path(home.path());
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(config, r#"{"thread":{"on_stopped":"marker"}}"#).unwrap();
         let (restore, titles, attention) = cx.update(|cx| {
+            crate::lifecycle_config::install_for_test(home.path(), cx);
             TerminalThreadMetadataStore::init_global(cx);
             (
                 TerminalRestoreStore::init_with_db(db, cx),
@@ -593,5 +652,99 @@ mod tests {
         cx.update(crate::lifecycle_config::reload_for_test);
         poll(LIVE).await;
         assert!(!stale(cx));
+    }
+
+    /// `thread.on_stopped`: the default `close` removes the thread of a stopped
+    /// session (its metadata row) once the debounce passes, leaving `marker`
+    /// and `dry_run` to keep it with the `[stopped]` marker. Temp HOME only.
+    async fn check_on_stopped(
+        cx: &mut TestAppContext,
+        name: &'static str,
+        config: &str,
+        closed: bool,
+    ) {
+        {
+            let db = db::kvp::KeyValueStore::open_test_db(name).await;
+            let home = tempfile::tempdir().unwrap();
+            let path = crate::lifecycle_config::config_path(home.path());
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, config).unwrap();
+            let jobs = tempfile::tempdir().unwrap();
+            job(jobs.path(), "5e0b5555", "stopped");
+            let id = crate::agent_panel::TerminalId::test_new();
+            let (restore, titles, attention) = cx.update(|cx| {
+                crate::lifecycle_config::install_for_test(home.path(), cx);
+                TerminalThreadMetadataStore::init_global(cx);
+                let restore = TerminalRestoreStore::init_with_db(db, cx);
+                let titles = TerminalThreadMetadataStore::global(cx);
+                restore.update(cx, |store, cx| {
+                    store.set(
+                        &id.to_key_string(),
+                        TerminalRestoreState {
+                            init_command: Some("claude attach 5e0b5555".into()),
+                            open: true,
+                            ..Default::default()
+                        },
+                        cx,
+                    )
+                });
+                titles.update(cx, |store, cx| store.save(metadata(id, "Stop"), cx));
+                (restore, titles, TerminalAttention::init(cx))
+            });
+            let mut async_cx = cx.to_async();
+            for _ in 0..3 {
+                let local: BTreeMap<String, String> =
+                    [(id.to_key_string(), "5e0b5555".to_string())].into();
+                let threads = AttachThreads {
+                    typed: local.clone(),
+                    local,
+                    ..Default::default()
+                };
+                crate::terminal_attention::poll_threads(
+                    &attention,
+                    threads,
+                    Vec::new(),
+                    Some(jobs.path().to_path_buf()),
+                    || Some(EMPTY.to_string()),
+                    &mut async_cx,
+                )
+                .await;
+            }
+            let present = titles.read_with(cx, |store, _| store.entry(id).is_some());
+            assert_eq!(!present, closed, "{name}");
+            let state = restore.read_with(cx, |store, _| store.state(&id.to_key_string()));
+            if name == "close_disabled" {
+                assert!(!state.stale, "{name}: disabled marks nothing");
+            } else {
+                assert!(state.stopped, "{name}");
+            }
+            if !closed && name != "close_disabled" {
+                let title =
+                    titles.read_with(cx, |store, _| store.entry(id).unwrap().title.to_string());
+                assert_eq!(title, "[stopped] Stop", "{name}");
+            }
+        }
+    }
+
+    // One test per case: the metadata test db is shared by name inside a test.
+    #[gpui::test]
+    async fn stopped_thread_closes_by_default(cx: &mut TestAppContext) {
+        check_on_stopped(cx, "close_default", "{}", true).await;
+    }
+
+    #[gpui::test]
+    async fn stopped_thread_stays_with_on_stopped_marker(cx: &mut TestAppContext) {
+        let config = r#"{"thread":{"on_stopped":"marker"}}"#;
+        check_on_stopped(cx, "close_marker", config, false).await;
+    }
+
+    #[gpui::test]
+    async fn stopped_thread_stays_in_dry_run(cx: &mut TestAppContext) {
+        check_on_stopped(cx, "close_dry_run", r#"{"dry_run":true}"#, false).await;
+    }
+
+    #[gpui::test]
+    async fn stopped_thread_untouched_when_disabled(cx: &mut TestAppContext) {
+        check_on_stopped(cx, "close_disabled", r#"{"enabled":false}"#, false).await;
     }
 }

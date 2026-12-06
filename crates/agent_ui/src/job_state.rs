@@ -18,6 +18,10 @@ pub struct JobState {
     pub needs: Option<String>,
     #[serde(default)]
     pub template: Option<String>,
+    /// The claude session UUID (survives a restart of the job; used to
+    /// follow a session whose 8-hex id changed).
+    #[serde(default, rename = "sessionId")]
+    pub session_id: Option<String>,
     #[serde(default, rename = "respawnFlags")]
     pub respawn_flags: Vec<String>,
 }

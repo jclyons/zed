@@ -28,6 +28,7 @@ pub mod terminal_attention;
 mod terminal_codegen;
 mod terminal_inline_assistant;
 pub mod terminal_lifecycle;
+pub mod terminal_reattach;
 pub mod terminal_restore;
 pub mod terminal_restore_store;
 pub mod terminal_thread_metadata_store;
