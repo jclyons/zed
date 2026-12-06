@@ -91,6 +91,7 @@ pub fn defaults() -> Value {
             "order": true,
             "sync_config": true
         },
+        "badges": { "heal": true, "grace_polls": 3 },
         "stale_marker": "source-sets",
         "remote_poll_s": 15,
         "machines": {
@@ -504,6 +505,10 @@ pub struct Settings {
     /// Wait before try N+1 (the last entry repeats). Never empty.
     pub reattach_backoff: Vec<Duration>,
     pub reattach_max_tries: u32,
+    /// `badges.heal`: follow the successor job of a dead attach target.
+    pub badges_heal: bool,
+    /// `badges.grace_polls`: polls the last badges stay with no successor.
+    pub badges_grace_polls: u32,
 }
 
 impl Settings {
@@ -554,6 +559,8 @@ impl Settings {
                 }
             },
             reattach_max_tries: number("thread", "reattach_max_tries").min(100) as u32,
+            badges_heal: effective["badges"]["heal"].as_bool().unwrap_or(true),
+            badges_grace_polls: number("badges", "grace_polls").min(1000) as u32,
         }
     }
 }

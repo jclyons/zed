@@ -24,6 +24,15 @@ pub struct JobState {
     pub session_id: Option<String>,
     #[serde(default, rename = "respawnFlags")]
     pub respawn_flags: Vec<String>,
+    /// The session name (`glider-manager`, or `glider-manager (2)` for a copy).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Set on a job that resumed another session.
+    #[serde(default, rename = "resumeSessionId")]
+    pub resume_session_id: Option<String>,
+    /// ISO-8601 UTC text (fixed width, so it sorts as text).
+    #[serde(default, rename = "updatedAt")]
+    pub updated_at: Option<String>,
 }
 
 impl JobState {
