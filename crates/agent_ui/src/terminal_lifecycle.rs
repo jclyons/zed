@@ -30,7 +30,8 @@ pub const STOPPED_PREFIX: &str = "[stopped] ";
 pub enum Class {
     /// In `claude agents --json` (and not stopped/failed in its state.json).
     Live,
-    /// Deliberately stopped: state.json `stopped`, or its job dir was removed.
+    /// Deliberately stopped: state.json `stopped`, its job dir was removed, or
+    /// a valid stop record (`stop_record`) exists for it.
     Stopped,
     /// Not running and not stopped (includes `failed`).
     Dead,
@@ -106,6 +107,14 @@ pub fn classify(agents_json: Option<&str>, jobs_dir: Option<&Path>, target: &str
             Some("failed") => Class::Dead,
             _ => Class::Live,
         };
+    }
+    // Not in the list: a valid stop record (W1, written by `--agent-stop`
+    // before `claude stop`) says it was stopped deliberately. A listed row is
+    // live above whatever the record says (respawned or revived since).
+    if let Some(stopped) = jobs_dir.and_then(crate::stop_record::dir_for_jobs)
+        && crate::stop_record::valid(&stopped, target, Some(json)).is_some()
+    {
+        return Class::Stopped;
     }
     // Not in the list: stopped, removed, or dead.
     let Some(dir) = jobs_dir else {
@@ -367,6 +376,56 @@ mod tests {
         // A live row whose state.json says stopped/failed is not live.
         job(dir.path(), "aaaa1111", "stopped");
         assert_eq!(classify(Some(LIVE), jobs, "aaaa1111"), Class::Stopped);
+    }
+
+    /// W1: a stop record turns "not listed" into Stopped; a listed row stays
+    /// live (respawned after the record); garbage or no record stays Dead.
+    /// Temp HOME (`<tmp>/.claude/jobs`), never the real `~/.claude`.
+    #[test]
+    fn classify_honours_stop_records() {
+        let home = tempfile::tempdir().unwrap();
+        let jobs_dir = home.path().join(".claude").join("jobs");
+        let jobs = Some(jobs_dir.as_path());
+        let stopped = crate::stop_record::dir(home.path());
+        job(&jobs_dir, "aaaa1111", "done");
+        job(&jobs_dir, "dead9999", "done");
+        // No record: dead as today.
+        assert_eq!(classify(Some(EMPTY), jobs, "dead9999"), Class::Dead);
+        // Record + not listed: stopped.
+        let record = crate::stop_record::StopRecord {
+            id: "dead9999".into(),
+            session_id: None,
+            name: Some("w".into()),
+            stopped_at: 1_000,
+            by: Some(crate::stop_record::BY_AGENT_STOP.into()),
+        };
+        crate::stop_record::write(&stopped, &record).unwrap();
+        assert_eq!(classify(Some(EMPTY), jobs, "dead9999"), Class::Stopped);
+        // Unknown CLI output still wins over the record.
+        assert_eq!(classify(None, jobs, "dead9999"), Class::Unknown);
+        // Respawned after the record (newer startedAt, listed): live.
+        let respawned =
+            r#"[{"id":"dead9999","sessionId":"s","name":"w","state":"done","startedAt":2000}]"#;
+        assert_eq!(classify(Some(respawned), jobs, "dead9999"), Class::Live);
+        // Listed with an older startedAt (stop still in flight): live too.
+        let older =
+            r#"[{"id":"dead9999","sessionId":"s","name":"w","state":"done","startedAt":500}]"#;
+        assert_eq!(classify(Some(older), jobs, "dead9999"), Class::Live);
+        // Garbage record: treated as absent, so dead.
+        std::fs::write(stopped.join("dead9999.json"), "{{garbage").unwrap();
+        assert_eq!(classify(Some(EMPTY), jobs, "dead9999"), Class::Dead);
+        // A record without a job dir still says stopped (record beats removal).
+        crate::stop_record::write(
+            &stopped,
+            &crate::stop_record::StopRecord {
+                id: "feed0000".into(),
+                ..record
+            },
+        )
+        .unwrap();
+        assert_eq!(classify(Some(EMPTY), jobs, "feed0000"), Class::Stopped);
+        // A live session with no record is untouched.
+        assert_eq!(classify(Some(LIVE), jobs, "aaaa1111"), Class::Live);
     }
 
     #[test]
@@ -746,5 +805,88 @@ mod tests {
     #[gpui::test]
     async fn stopped_thread_untouched_when_disabled(cx: &mut TestAppContext) {
         check_on_stopped(cx, "close_disabled", r#"{"enabled":false}"#, false).await;
+    }
+    /// W1 end to end: a session that left the list with a stop record (its
+    /// state.json still says `done`, as after a real `claude stop`) is closed by
+    /// the default `on_stopped = close`; without a record it is only marked
+    /// stale, as today. Temp HOME (`<tmp>/.claude/...`) only.
+    async fn check_stop_record_close(cx: &mut TestAppContext, name: &'static str, record: bool) {
+        let db = db::kvp::KeyValueStore::open_test_db(name).await;
+        let home = tempfile::tempdir().unwrap();
+        let jobs_dir = home.path().join(".claude").join("jobs");
+        job(&jobs_dir, "dead9999", "done");
+        if record {
+            crate::stop_record::write(
+                &crate::stop_record::dir(home.path()),
+                &crate::stop_record::StopRecord::new(
+                    "dead9999",
+                    None,
+                    None,
+                    crate::stop_record::BY_AGENT_STOP,
+                ),
+            )
+            .unwrap();
+        }
+        let id = crate::agent_panel::TerminalId::test_new();
+        let (restore, titles, attention) = cx.update(|cx| {
+            crate::lifecycle_config::install_for_test(home.path(), cx);
+            TerminalThreadMetadataStore::init_global(cx);
+            let restore = TerminalRestoreStore::init_with_db(db, cx);
+            let titles = TerminalThreadMetadataStore::global(cx);
+            restore.update(cx, |store, cx| {
+                store.set(
+                    &id.to_key_string(),
+                    TerminalRestoreState {
+                        init_command: Some("claude attach dead9999".into()),
+                        open: true,
+                        ..Default::default()
+                    },
+                    cx,
+                )
+            });
+            titles.update(cx, |store, cx| store.save(metadata(id, "W"), cx));
+            (restore, titles, TerminalAttention::init(cx))
+        });
+        let mut async_cx = cx.to_async();
+        for _ in 0..3 {
+            let local: BTreeMap<String, String> =
+                [(id.to_key_string(), "dead9999".to_string())].into();
+            let threads = AttachThreads {
+                typed: local.clone(),
+                local,
+                ..Default::default()
+            };
+            crate::terminal_attention::poll_threads(
+                &attention,
+                threads,
+                Vec::new(),
+                Some(jobs_dir.clone()),
+                || Some(EMPTY.to_string()),
+                &mut async_cx,
+            )
+            .await;
+        }
+        let present = titles.read_with(cx, |store, _| store.entry(id).is_some());
+        let state = restore.read_with(cx, |store, _| store.state(&id.to_key_string()));
+        assert!(state.stale, "{name}");
+        if record {
+            assert!(!present, "{name}: closed");
+            assert!(state.stopped, "{name}");
+        } else {
+            assert!(present, "{name}: kept");
+            assert!(!state.stopped, "{name}: dead, not stopped");
+            let title = titles.read_with(cx, |store, _| store.entry(id).unwrap().title.to_string());
+            assert_eq!(title, "[stale] W", "{name}");
+        }
+    }
+
+    #[gpui::test]
+    async fn stop_record_closes_the_thread(cx: &mut TestAppContext) {
+        check_stop_record_close(cx, "stop_record_close", true).await;
+    }
+
+    #[gpui::test]
+    async fn no_stop_record_stays_dead(cx: &mut TestAppContext) {
+        check_stop_record_close(cx, "stop_record_absent", false).await;
     }
 }

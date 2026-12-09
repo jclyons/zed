@@ -25,6 +25,7 @@ mod model_search;
 mod model_selector;
 mod model_selector_popover;
 mod profile_selector;
+pub mod stop_record;
 pub mod terminal_attention;
 mod terminal_codegen;
 mod terminal_inline_assistant;
