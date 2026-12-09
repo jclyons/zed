@@ -102,6 +102,14 @@ pub fn classify(agents_json: Option<&str>, jobs_dir: Option<&Path>, target: &str
     if found.is_some() {
         // In the live list: only an explicit stopped/failed state.json overrides.
         let id = crate::terminal_attention::find_session_id(json, target);
+        // A stop record the row has outlived (respawned or attach-revived
+        // after the stop: `startedAt` newer than `stopped_at`) is cleared now,
+        // so a later death of the revived session classifies Dead, not Stopped.
+        if let Some(stopped) = jobs_dir.and_then(crate::stop_record::dir_for_jobs)
+            && let Some(id) = id.as_deref()
+        {
+            crate::stop_record::clear_if_void(&stopped, id, json);
+        }
         return match id.and_then(|id| job_state(&id)).flatten().as_deref() {
             Some("stopped") => Class::Stopped,
             Some("failed") => Class::Dead,
@@ -111,6 +119,8 @@ pub fn classify(agents_json: Option<&str>, jobs_dir: Option<&Path>, target: &str
     // Not in the list: a valid stop record (W1, written by `--agent-stop`
     // before `claude stop`) says it was stopped deliberately. A listed row is
     // live above whatever the record says (respawned or revived since).
+    // Records are keyed by the exact 8-hex job id: a name or short-prefix
+    // attach target never matches one and keeps today's classification.
     if let Some(stopped) = jobs_dir.and_then(crate::stop_record::dir_for_jobs)
         && crate::stop_record::valid(&stopped, target, Some(json)).is_some()
     {
@@ -424,6 +434,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(classify(Some(EMPTY), jobs, "feed0000"), Class::Stopped);
+        // Revived after the stop (listed, newer startedAt) clears the record,
+        // so dying on its own later is Dead, not Stopped.
+        crate::stop_record::write(
+            &stopped,
+            &crate::stop_record::StopRecord {
+                id: "dead9999".into(),
+                session_id: None,
+                name: None,
+                stopped_at: 1_000,
+                by: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(classify(Some(EMPTY), jobs, "dead9999"), Class::Stopped);
+        assert_eq!(classify(Some(respawned), jobs, "dead9999"), Class::Live);
+        assert_eq!(crate::stop_record::read(&stopped, "dead9999"), None);
+        assert_eq!(classify(Some(EMPTY), jobs, "dead9999"), Class::Dead);
+        // A listed row older than the record (stop in flight) keeps it.
+        crate::stop_record::write(
+            &stopped,
+            &crate::stop_record::StopRecord::new("dead9999", None, None, "t"),
+        )
+        .unwrap();
+        assert_eq!(classify(Some(older), jobs, "dead9999"), Class::Live);
+        assert_eq!(classify(Some(EMPTY), jobs, "dead9999"), Class::Stopped);
+        // A name target never matches a record (keyed by the 8-hex id).
+        assert_eq!(classify(Some(EMPTY), jobs, "w"), Class::Dead);
         // A live session with no record is untouched.
         assert_eq!(classify(Some(LIVE), jobs, "aaaa1111"), Class::Live);
     }

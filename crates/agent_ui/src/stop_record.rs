@@ -9,7 +9,8 @@
 //! A record is void once the session's live row has a `startedAt` newer than
 //! its `stopped_at` (a deliberate respawn or an attach-revive afterwards).
 //! A missing, unreadable or garbage record is treated as absent, silently.
-//! Records are never deleted automatically (`clear` is for W2/W3 callers).
+//! L1 clears a record once it is void (the session is listed again with a
+//! newer `startedAt`); otherwise records stay until `clear` (W2/W3 callers).
 
 use std::path::{Path, PathBuf};
 
@@ -127,6 +128,17 @@ pub fn valid(dir: &Path, id: &str, agents_json: Option<&str>) -> Option<StopReco
     (!record.is_void(started)).then_some(record)
 }
 
+/// Clears the record for `id` when the live row in `agents_json` started
+/// after it (respawned or attach-revived since the stop). Errors are ignored:
+/// the next poll retries. Returns whether a record was removed.
+pub fn clear_if_void(dir: &Path, id: &str, agents_json: &str) -> bool {
+    let Some(record) = read(dir, id) else {
+        return false;
+    };
+    let started = crate::terminal_reattach::started_at_ms(agents_json, id);
+    record.is_void(started) && clear(dir, id).unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     //! Temp dirs only: never the real `~/.claude`.
@@ -210,6 +222,12 @@ mod tests {
         assert!(valid(&dir, "aaaa1111", None).is_some());
         assert!(valid(&dir, "aaaa1111", Some(older)).is_some());
         assert!(valid(&dir, "aaaa1111", Some(newer)).is_none());
+        // Only a void record is cleared.
+        assert!(!clear_if_void(&dir, "aaaa1111", older));
+        assert!(!clear_if_void(&dir, "aaaa1111", "[]"));
+        assert!(read(&dir, "aaaa1111").is_some());
+        assert!(clear_if_void(&dir, "aaaa1111", newer));
+        assert_eq!(read(&dir, "aaaa1111"), None);
     }
 
     #[test]
