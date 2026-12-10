@@ -120,11 +120,26 @@ pub fn clear(dir: &Path, id: &str) -> Result<bool> {
     }
 }
 
+/// `startedAt` of the row whose `id` is exactly `id`. Never a `sessionId`
+/// prefix or a name, so this agrees with the supervisor's record matching: a
+/// resumed job whose `sessionId` starts with a stopped id must not void it.
+fn row_started_at_ms(agents_json: &str, id: &str) -> Option<u64> {
+    let agents: serde_json::Value = serde_json::from_str(agents_json).ok()?;
+    let value = agents
+        .as_array()?
+        .iter()
+        .find(|row| row.get("id").and_then(|value| value.as_str()) == Some(id))?
+        .get("startedAt")?;
+    value
+        .as_u64()
+        .or_else(|| value.as_f64().map(|ms| ms as u64))
+}
+
 /// The record for `id` if it is not void against `agents_json` (the plain
 /// `claude agents --json`; `None` = no live row known, so not void).
 pub fn valid(dir: &Path, id: &str, agents_json: Option<&str>) -> Option<StopRecord> {
     let record = read(dir, id)?;
-    let started = agents_json.and_then(|json| crate::terminal_reattach::started_at_ms(json, id));
+    let started = agents_json.and_then(|json| row_started_at_ms(json, id));
     (!record.is_void(started)).then_some(record)
 }
 
@@ -135,7 +150,7 @@ pub fn clear_if_void(dir: &Path, id: &str, agents_json: &str) -> bool {
     let Some(record) = read(dir, id) else {
         return false;
     };
-    let started = crate::terminal_reattach::started_at_ms(agents_json, id);
+    let started = row_started_at_ms(agents_json, id);
     record.is_void(started) && clear(dir, id).unwrap_or(false)
 }
 
@@ -228,6 +243,28 @@ mod tests {
         assert!(read(&dir, "aaaa1111").is_some());
         assert!(clear_if_void(&dir, "aaaa1111", newer));
         assert_eq!(read(&dir, "aaaa1111"), None);
+    }
+
+    /// Same matching as the Python supervisor: only the row's exact `id`.
+    #[test]
+    fn another_rows_session_id_or_name_does_not_void_a_record() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = dir(home.path());
+        let record = StopRecord {
+            id: "aaaa1111".into(),
+            session_id: None,
+            name: None,
+            stopped_at: 1_000,
+            by: None,
+        };
+        write(&dir, &record).unwrap();
+        for other in [
+            r#"[{"id":"bbbb2222","sessionId":"aaaa1111-0000","name":"x","startedAt":2000}]"#,
+            r#"[{"id":"bbbb2222","sessionId":"s","name":"aaaa1111","startedAt":2000}]"#,
+        ] {
+            assert!(valid(&dir, "aaaa1111", Some(other)).is_some(), "{other}");
+            assert!(!clear_if_void(&dir, "aaaa1111", other), "{other}");
+        }
     }
 
     #[test]

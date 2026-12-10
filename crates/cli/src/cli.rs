@@ -143,6 +143,13 @@ pub enum CliRequest {
         id: String,
         badges: Vec<String>,
     },
+    /// `--agent-stop <session-8hex | thread-id> [--dry-run]`: stop a
+    /// background session and close its terminal thread(s). Appended last
+    /// (index 11).
+    StopAgentSession {
+        target: String,
+        dry_run: bool,
+    },
 }
 
 /// Most badges one thread can carry.
@@ -461,6 +468,28 @@ mod tests {
             section: None,
         };
         assert_eq!(variant_index(&update), 7);
+    }
+
+    /// WINDDOWN's variant is appended at 11: golden bytes and a bincode
+    /// round trip.
+    #[test]
+    fn stop_variant_is_appended_with_stable_wire_bytes() {
+        for dry_run in [false, true] {
+            let stop = CliRequest::StopAgentSession {
+                target: "39112c2d".into(),
+                dry_run,
+            };
+            let mut expected = 11u32.to_le_bytes().to_vec();
+            expected.extend(bincode_string("39112c2d"));
+            expected.push(u8::from(dry_run));
+            let bytes = bincode::serialize(&stop).unwrap();
+            assert_eq!(bytes, expected);
+            assert!(matches!(
+                bincode::deserialize::<CliRequest>(&bytes).unwrap(),
+                CliRequest::StopAgentSession { target, dry_run: d }
+                    if target == "39112c2d" && d == dry_run
+            ));
+        }
     }
 
     #[test]

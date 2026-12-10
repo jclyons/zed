@@ -832,6 +832,15 @@ pub async fn handle_cli_request(
             )
             .await;
         }
+        CliRequest::StopAgentSession { target, dry_run } => {
+            crate::zed::cli_agent::handle_stop_agent_session(
+                target,
+                dry_run,
+                responses.as_ref(),
+                cx,
+            )
+            .await
+        }
         CliRequest::SetAgentBadges { id, badges } => {
             crate::zed::cli_agent::handle_set_agent_badges(id, badges, responses.as_ref(), cx)
                 .await;

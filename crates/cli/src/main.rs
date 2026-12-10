@@ -157,6 +157,17 @@ struct Args {
         conflicts_with_all = ["paths_with_position", "agent_list", "debug_state", "diff", "agent_new", "agent_close"]
     )]
     agent_rename: Option<Vec<String>>,
+    /// Stop a background claude session (8-hex id, or the id of a terminal
+    /// thread attached to it) and close its terminal thread(s).
+    #[arg(
+        long,
+        value_name = "SESSION|THREAD_ID",
+        conflicts_with_all = ["paths_with_position", "agent_list", "debug_state", "diff", "agent_new", "agent_close", "agent_rename", "agent_set_parent", "agent_set_section", "agent_set_badges"]
+    )]
+    agent_stop: Option<String>,
+    /// With --agent-stop: only report what would be stopped and closed.
+    #[arg(long, requires = "agent_stop")]
+    dry_run: bool,
     /// Nest the new terminal thread under the thread with this id (requires --agent-new).
     #[arg(
         long,
@@ -355,6 +366,12 @@ fn create_empty_stub(temp_dir: &mut TempDir, rel: &Path) -> anyhow::Result<PathB
 /// Builds the `--agent-close` / `--agent-rename` request, if one was given.
 /// `--agent-close` needs exactly one of an id or `--title`.
 fn build_agent_manage_request(args: &Args) -> Result<Option<CliRequest>> {
+    if let Some(target) = &args.agent_stop {
+        return Ok(Some(CliRequest::StopAgentSession {
+            target: target.clone(),
+            dry_run: args.dry_run,
+        }));
+    }
     if let Some(close) = &args.agent_close {
         let id = close.clone().filter(|id| !id.is_empty());
         anyhow::ensure!(
@@ -379,6 +396,23 @@ fn build_agent_manage_request(args: &Args) -> Result<Option<CliRequest>> {
         }
     }
     Ok(None)
+}
+
+/// What to print and exit with when the app drops the connection without
+/// replying: it is too old to decode the request. `--agent-stop` reports
+/// "unsupported" (4); never 0, since nothing was stopped.
+fn unanswered_reply(is_agent_stop: bool) -> (&'static str, i32) {
+    if is_agent_stop {
+        (
+            "zed: this CPZed build lacks --agent-stop; deploy a build with CPZED-WINDDOWN.",
+            4,
+        )
+    } else {
+        (
+            "zed: the running app did not answer this request; it is probably too old for it. Relaunch CPZed and retry.",
+            1,
+        )
+    }
 }
 
 fn build_agent_new_request(
@@ -502,6 +536,32 @@ mod tests {
         assert!(parse(&["--agent-new", "--agent-list"]).is_err());
         assert!(parse(&["--agent-new", "--open-project", "--new-window"]).is_err());
         assert!(parse(&["--command", "x"]).is_err());
+    }
+
+    #[test]
+    fn agent_stop_flags() {
+        let args = Args::try_parse_from(["zed", "--agent-stop", "39112c2d"]).unwrap();
+        assert!(matches!(
+            build_agent_manage_request(&args).unwrap(),
+            Some(CliRequest::StopAgentSession { target, dry_run: false }) if target == "39112c2d"
+        ));
+        let args = Args::try_parse_from(["zed", "--agent-stop", "39112c2d", "--dry-run"]).unwrap();
+        assert!(matches!(
+            build_agent_manage_request(&args).unwrap(),
+            Some(CliRequest::StopAgentSession { dry_run: true, .. })
+        ));
+        assert!(Args::try_parse_from(["zed", "--dry-run"]).is_err());
+        assert!(Args::try_parse_from(["zed", "--agent-stop"]).is_err());
+        assert!(Args::try_parse_from(["zed", "--agent-stop", "a", "--agent-list"]).is_err());
+        assert!(Args::try_parse_from(["zed", "--agent-stop", "a", "--agent-close", "b"]).is_err());
+    }
+
+    #[test]
+    fn an_app_too_old_for_agent_stop_is_unsupported_not_success() {
+        let (message, status) = unanswered_reply(true);
+        assert_eq!(status, 4);
+        assert!(message.contains("lacks --agent-stop"));
+        assert_eq!(unanswered_reply(false).1, 1);
     }
 
     #[test]
@@ -1171,6 +1231,10 @@ fn run() -> Result<()> {
                     cwd: env::current_dir().ok(),
                 };
 
+                let is_agent_stop = matches!(
+                    &agent_manage_request,
+                    Some(CliRequest::StopAgentSession { .. })
+                );
                 let expects_agent_reply = agent_manage_request.is_some()
                     || agent_update_request.is_some()
                     || matches!(
@@ -1214,10 +1278,9 @@ fn run() -> Result<()> {
                 // An app built before --agent-close/--agent-rename cannot decode the
                 // request, drops the connection and never replies.
                 if expects_agent_reply && exit_status.lock().is_none() {
-                    eprintln!(
-                        "zed: the running app did not answer this request; it is probably too old for it. Relaunch CPZed and retry."
-                    );
-                    exit_status.lock().replace(1);
+                    let (message, status) = unanswered_reply(is_agent_stop);
+                    eprintln!("{message}");
+                    exit_status.lock().replace(status);
                 }
 
                 Ok(())
