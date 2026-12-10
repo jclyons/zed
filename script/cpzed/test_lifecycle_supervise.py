@@ -440,5 +440,110 @@ class Status(Env):
         self.assertIn("DISABLED (OFF file present)", out)
 
 
+class StopRecords(Env):
+    """Temp HOME and fake `claude` only (see module docstring)."""
+
+    def record(self, jid="abcd1234", name="cpzed-x", stopped_at=None, text=None):
+        d = os.path.join(self.lc, "stopped")
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, jid + ".json")
+        with open(path, "w") as f:
+            if text is None:
+                json.dump({"id": jid, "sessionId": SID, "name": name,
+                           "stopped_at": stopped_at or self.t * 1000, "by": "agent-stop"}, f)
+            else:
+                f.write(text)
+        return path
+
+    def row(self, started_at, state="idle"):
+        return {"id": "abcd1234", "sessionId": SID, "name": "cpzed-x", "state": state,
+                "startedAt": started_at}
+
+    def passes(self, start, n=3):
+        for i in range(n):
+            r = self.run_cli("--once", dt=start + 60 * i)
+        return r
+
+    def test_dead_with_record_is_skipped(self):
+        self.dead_session()
+        path = self.record()
+        r = self.passes(0)
+        self.assertEqual(self.respawns(), [])
+        self.assertIn("stopped (stop record)", r.stdout)
+        self.assertTrue(os.path.exists(path))
+
+    def test_failed_row_older_than_record_is_skipped(self):
+        self.dead_session()
+        self.record()
+        self.agents([self.row(self.t * 1000 - 1, "failed")])
+        self.passes(0)
+        self.assertEqual(self.respawns(), [])
+
+    def test_void_record_cleared_then_restarted_again(self):
+        self.dead_session()
+        path = self.record()
+        self.passes(0)
+        self.agents([self.row(self.t * 1000 + 1)])  # revived after the stop
+        r = self.run_cli("--once", dt=200)
+        self.assertIn("void", r.stdout)
+        self.assertFalse(os.path.exists(path))
+        self.agents([])                             # and later dies
+        self.passes(300, 2)
+        self.assertEqual(self.respawns(), ["abcd1234"])
+
+    def test_void_failed_row_is_restarted(self):
+        self.dead_session()
+        self.record()
+        self.agents([self.row(self.t * 1000 + 1, "failed")])
+        self.passes(0, 2)
+        self.assertEqual(self.respawns(), ["abcd1234"])
+
+    def test_garbage_record_is_restarted(self):
+        self.dead_session()
+        for n, text in enumerate((
+                "{{garbage", "[]", '{"id":"abcd1234"}', '{"id":"bbbb2222","stopped_at":5}',
+                '{"id":"abcd1234","stopped_at":"5"}', '{"id":"abcd1234","stopped_at":5.5}',
+                '{"id":"abcd1234","stopped_at":-1}', '{"id":"abcd1234","stopped_at":5,"name":7}',
+                '{"id":"abcd1234","stopped_at":5,"x":NaN}')):
+            self.config({"restart": {"max_restarts": 50, "backoff_s": [1]}})
+            self.record(text=text)
+            self.passes(1000 * (n + 1), 2)
+            self.assertEqual(len(self.respawns()), n + 1, text)
+
+    def test_dry_run_does_not_clear_void_record(self):
+        self.dead_session()
+        path = self.record()
+        self.agents([self.row(self.t * 1000 + 1)])
+        r = self.run_cli("--dry-run")
+        self.assertIn("would clear", r.stdout)
+        self.assertTrue(os.path.exists(path))
+
+    def test_status_lists_records(self):
+        self.dead_session()
+        self.record()
+        self.record("11111111", name="gone")
+        self.record("22222222", text="garbage")
+        out = self.run_cli("--status").stdout
+        self.assertIn("cpzed-x [abcd1234] stopped (stop record)", out)
+        self.assertIn("gone [11111111] stopped ", out)
+        self.assertNotIn("22222222", out)
+        j = json.loads(self.run_cli("--status", "--json").stdout)
+        self.assertEqual([s["id"] for s in j["stop_records"]], ["11111111", "abcd1234"])
+        self.assertFalse(j["stop_records"][1]["void"])
+
+    def test_clear_removes_only_that_names_records(self):
+        self.dead_session()
+        by_keep = self.record(name=None)             # matched via keep.json id
+        by_name = self.record("11111111")            # matched via the record's name
+        other = self.record("33333333", name="other")
+        r = self.run_cli("--clear", "cpzed-x")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(by_keep))
+        self.assertFalse(os.path.exists(by_name))
+        self.assertTrue(os.path.exists(other))
+        self.passes(0, 2)
+        self.assertEqual(self.respawns(), ["abcd1234"])
+
+
 if __name__ == "__main__":
     unittest.main()
