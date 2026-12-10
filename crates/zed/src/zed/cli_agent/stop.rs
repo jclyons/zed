@@ -6,12 +6,12 @@
 //! never see an unexplained disappearance, and threads are closed only after
 //! the session is confirmed gone from `claude agents --json`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use agent_ui::job_state::JobState;
 use agent_ui::stop_record::{self, StopRecord};
-use agent_ui::terminal_restore::attach_command;
+use agent_ui::terminal_restore::{agents_json_with_env, attach_command};
 use agent_ui::terminal_restore_store::TerminalRestoreStore;
 use cli::{CliResponse, CliResponseSink};
 use gpui::{App, AppContext as _, AsyncApp};
@@ -28,8 +28,9 @@ use super::{
 
 /// The session runs on another machine.
 const EXIT_REMOTE: i32 = 8;
-/// `claude agents --json` failed or was not understood; nothing was done.
-const EXIT_LIVENESS_UNKNOWN: i32 = 9;
+/// Liveness cannot be told (`claude agents --json` failed, listed nothing or
+/// was not understood, or the session moved); nothing was done.
+pub(super) const EXIT_LIVENESS_UNKNOWN: i32 = 9;
 /// `claude stop` failed or the session is still listed; nothing was closed.
 const EXIT_STOP_FAILED: i32 = 10;
 
@@ -37,7 +38,7 @@ const VERIFY_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Serializes stops, so a second call for the same session cannot remove the
 /// record the first one is relying on.
-static STOP_LOCK: smol::lock::Mutex<()> = smol::lock::Mutex::new(());
+pub(super) static STOP_LOCK: smol::lock::Mutex<()> = smol::lock::Mutex::new(());
 
 /// How `claude` is run and where its files live. Tests substitute a fake
 /// `claude` on a temp PATH and a temp home.
@@ -50,6 +51,8 @@ pub struct StopEnv {
     pub home: PathBuf,
     /// Limit for one `claude agents --json`.
     pub agents_timeout: Duration,
+    /// Host uptime; `None` asks the system (`--agent-close-stale`).
+    pub uptime: Option<Duration>,
 }
 
 impl Default for StopEnv {
@@ -60,13 +63,13 @@ impl Default for StopEnv {
             vars: Vec::new(),
             home: paths::home_dir().clone(),
             agents_timeout: Duration::from_secs(5),
+            uptime: None,
         }
     }
 }
 
 struct ClaudeOutput {
     success: bool,
-    stdout: String,
     stderr: String,
 }
 
@@ -92,7 +95,6 @@ impl StopEnv {
             let output = command.output().await.map_err(|error| error.to_string())?;
             Ok(ClaudeOutput {
                 success: output.status.success(),
-                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
                 stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
             })
         };
@@ -103,38 +105,56 @@ impl StopEnv {
         .await
     }
 
-    /// The rows of `claude agents --json`, or `None` when it cannot be told.
-    async fn agents(&self, timeout: Duration) -> Option<Vec<Value>> {
-        let output = self.claude("agents --json", timeout).await.ok()?;
-        if !output.success {
-            return None;
-        }
-        serde_json::from_str::<Value>(&output.stdout)
+    /// `claude agents --json` and its rows (possibly none), or `None` when it
+    /// cannot be told. Blocking: call off the foreground thread.
+    fn agents(&self) -> Option<(String, Vec<Value>)> {
+        let json = agents_json_with_env(&self.shell, self.login, &self.vars, self.agents_timeout)?;
+        let rows = serde_json::from_str::<Value>(&json)
             .ok()?
             .as_array()
-            .cloned()
+            .filter(|rows| rows.iter().all(Value::is_object))?
+            .clone();
+        Some((json, rows))
     }
 
-    /// `claude stop <id>`, then waits for the row to leave the list. `Err`
-    /// holds claude's stderr or what went wrong.
+    /// [`Self::agents`] with at least one row. An empty list is what a
+    /// restarting daemon or a fresh boot shows, so it says nothing about any
+    /// session.
+    pub(super) fn known_agents(&self) -> Result<(String, Vec<Value>), Failure> {
+        self.agents()
+            .filter(|(_, rows)| !rows.is_empty())
+            .ok_or_else(|| {
+                Failure::new(
+                    EXIT_LIVENESS_UNKNOWN,
+                    "`claude agents --json` failed, listed no session or was not understood; \
+                     nothing done",
+                )
+            })
+    }
+
+    /// `claude stop <id>`, then waits for the row to leave the list.
     async fn stop_and_verify(
         &self,
         id: &str,
         stop_timeout: Duration,
         verify: Duration,
-    ) -> Result<(), String> {
-        let output = self.claude(&format!("stop {id}"), stop_timeout).await?;
+    ) -> Result<(), StopError> {
+        let output = self
+            .claude(&format!("stop {id}"), stop_timeout)
+            .await
+            .map_err(StopError::Failed)?;
         if !output.success {
-            return Err(if output.stderr.is_empty() {
+            return Err(StopError::Failed(if output.stderr.is_empty() {
                 format!("`claude stop {id}` failed")
             } else {
                 output.stderr
-            });
+            }));
         }
         let deadline = Instant::now() + verify;
         loop {
-            // At least one full-length look, even with `verify_s: 0`.
-            let rows = self.agents(self.agents_timeout).await;
+            // At least one full-length look, even with `verify_s: 0`. An empty
+            // list counts here: `claude stop` has just reported success.
+            let rows = self.agents().map(|(_, rows)| rows);
             if rows
                 .as_ref()
                 .is_some_and(|rows| find_row(rows, id).is_none())
@@ -143,14 +163,43 @@ impl StopEnv {
             }
             if Instant::now() >= deadline {
                 return Err(match rows {
-                    Some(_) => format!("session {id} is still listed after `claude stop`"),
-                    None => format!("could not confirm that session {id} stopped"),
+                    Some(_) => StopError::Failed(format!(
+                        "session {id} is still listed after `claude stop`"
+                    )),
+                    None => StopError::Unconfirmed(format!(
+                        "could not confirm that session {id} stopped"
+                    )),
                 });
             }
             #[allow(clippy::disallowed_methods)]
             smol::Timer::after(VERIFY_INTERVAL).await;
         }
     }
+}
+
+enum StopError {
+    /// The session was not stopped: the record is removed.
+    Failed(String),
+    /// `claude stop` succeeded but the list could not be read afterwards: the
+    /// session is probably gone, so the record stays and nothing restarts it.
+    Unconfirmed(String),
+}
+
+/// The id of another listed job that carries the session of the job `id`: the
+/// session moved (same `sessionId`, new id) and may still be running. Blocking.
+pub(super) fn moved_to(rows: &[Value], jobs: &Path, id: &str) -> Option<String> {
+    if !stop_record::is_record_id(id) || find_row(rows, id).is_some() {
+        return None;
+    }
+    let session_id = JobState::read(jobs, id).and_then(|job| job.session_id);
+    rows.iter().find_map(|row| {
+        let listed = row.get("sessionId").and_then(Value::as_str)?;
+        // A job id is the head of the sessionId it started with, which covers
+        // a job dir that is already gone.
+        let same = session_id.as_deref() == Some(listed) || listed.starts_with(id);
+        let other = row.get("id").and_then(Value::as_str)?;
+        same.then(|| other.to_string())
+    })
 }
 
 /// The row whose `id` is exactly `id` (never a sessionId prefix or a name,
@@ -246,10 +295,29 @@ fn resolve_target(target: &str, cx: &mut App) -> Result<String, Failure> {
     Ok(session)
 }
 
-/// A successful reply, or a failed stop that still carries its JSON.
-struct Reply {
-    json: String,
-    failure: Option<Failure>,
+/// A successful reply, or a failure that still carries its JSON.
+pub(super) struct Reply {
+    pub(super) json: String,
+    pub(super) failure: Option<Failure>,
+}
+
+pub(super) fn send_reply(outcome: Result<Reply, Failure>, responses: &dyn CliResponseSink) {
+    let (stdout, failure) = match outcome {
+        Ok(reply) => (Some(reply.json), reply.failure),
+        Err(failure) => (None, Some(failure)),
+    };
+    if let Some(message) = stdout {
+        responses.send(CliResponse::Stdout { message }).log_err();
+    }
+    let status = failure.map_or(0, |failure| {
+        responses
+            .send(CliResponse::Stderr {
+                message: failure.message,
+            })
+            .log_err();
+        failure.status
+    });
+    responses.send(CliResponse::Exit { status }).log_err();
 }
 
 pub async fn handle_stop_agent_session(
@@ -277,22 +345,8 @@ pub async fn handle_stop_agent_session_with_env(
     responses: &dyn CliResponseSink,
     cx: &mut AsyncApp,
 ) {
-    let (stdout, failure) = match stop_agent_session(target, dry_run, env, timeouts, cx).await {
-        Ok(reply) => (Some(reply.json), reply.failure),
-        Err(failure) => (None, Some(failure)),
-    };
-    if let Some(message) = stdout {
-        responses.send(CliResponse::Stdout { message }).log_err();
-    }
-    let status = failure.map_or(0, |failure| {
-        responses
-            .send(CliResponse::Stderr {
-                message: failure.message,
-            })
-            .log_err();
-        failure.status
-    });
-    responses.send(CliResponse::Exit { status }).log_err();
+    let outcome = stop_agent_session(target, dry_run, env, timeouts, cx).await;
+    send_reply(outcome, responses);
 }
 
 async fn stop_agent_session(
@@ -315,20 +369,27 @@ async fn stop_agent_session(
     let settings = agent_ui::lifecycle_config::refresh(cx).await;
     let _stopping = STOP_LOCK.lock().await;
 
-    let rows = {
-        let env = env.clone();
-        cx.background_spawn(async move { env.agents(env.agents_timeout).await })
-            .await
-    }
-    .ok_or_else(|| {
-        Failure::new(
-            EXIT_LIVENESS_UNKNOWN,
-            "`claude agents --json` failed or was not understood; nothing done",
-        )
-    })?;
-    let row = find_row(&rows, &id);
     let jobs = env.home.join(".claude").join("jobs");
-    let job = JobState::read(&jobs, &id);
+    let (rows, job, moved) = {
+        let (env, jobs, id) = (env.clone(), jobs.clone(), id.clone());
+        cx.background_spawn(async move {
+            let (_, rows) = env.known_agents()?;
+            let job = JobState::read(&jobs, &id);
+            let moved = moved_to(&rows, &jobs, &id);
+            Ok::<_, Failure>((rows, job, moved))
+        })
+        .await?
+    };
+    if let Some(moved) = moved {
+        return Err(Failure::new(
+            EXIT_LIVENESS_UNKNOWN,
+            format!(
+                "the session of {id} is listed as {moved} and may still be running; nothing \
+                 done. Stop that one: zed --agent-stop {moved}"
+            ),
+        ));
+    }
+    let row = find_row(&rows, &id);
 
     let records = stop_record::dir(&env.home);
     // A session this machine knows nothing about (not listed, no job, never
@@ -381,10 +442,17 @@ async fn stop_agent_session(
             cx.background_spawn(async move { env.stop_and_verify(&id, timeout, verify).await })
                 .await
         };
-        if let Err(stderr) = stopped {
-            stop_record::clear(&records, &id).log_err();
-            let session =
-                json!({ "id": id, "name": name, "result": "stop_failed", "stderr": stderr });
+        if let Err(error) = stopped {
+            let (result, stderr, record) = match error {
+                StopError::Failed(stderr) => {
+                    stop_record::clear(&records, &id).log_err();
+                    ("stop_failed", stderr, None)
+                }
+                StopError::Unconfirmed(stderr) => ("stop_unconfirmed", stderr, Some(record_path)),
+            };
+            let session = json!({
+                "id": id, "name": name, "result": result, "stderr": stderr, "record": record,
+            });
             return Ok(Reply {
                 json: reply_json(&target, false, session, Vec::new()),
                 failure: Some(Failure::new(

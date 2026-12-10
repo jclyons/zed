@@ -63,7 +63,9 @@ Examples:
     `zed -n path-to-file `
           Open file/folder in a new window",
     after_help = "To read from stdin, append '-', e.g. 'ps axf | zed -'",
-    group = clap::ArgGroup::new("title_owner").args(["agent_new", "agent_close"]).multiple(true)
+    group = clap::ArgGroup::new("title_owner").args(["agent_new", "agent_close"]).multiple(true),
+    group = clap::ArgGroup::new("parent_owner").args(["agent_new", "agent_close_stale"]).multiple(true),
+    group = clap::ArgGroup::new("dry_run_owner").args(["agent_stop", "agent_close_stale"]).multiple(true)
 )]
 struct Args {
     /// Wait for all of the given paths to be opened/closed before exiting.
@@ -165,13 +167,24 @@ struct Args {
         conflicts_with_all = ["paths_with_position", "agent_list", "debug_state", "diff", "agent_new", "agent_close", "agent_rename", "agent_set_parent", "agent_set_section", "agent_set_badges"]
     )]
     agent_stop: Option<String>,
-    /// With --agent-stop: only report what would be stopped and closed.
-    #[arg(long, requires = "agent_stop")]
-    dry_run: bool,
-    /// Nest the new terminal thread under the thread with this id (requires --agent-new).
+    /// Close every terminal thread whose `claude attach` session is gone or
+    /// stopped (narrow it with --parent / --title-prefix). Stops nothing.
     #[arg(
         long,
-        requires = "agent_new",
+        conflicts_with_all = ["paths_with_position", "agent_list", "debug_state", "diff", "agent_new", "agent_close", "agent_rename", "agent_stop", "agent_set_parent", "agent_set_section", "agent_set_badges"]
+    )]
+    agent_close_stale: bool,
+    /// With --agent-close-stale: only threads whose title starts with this.
+    #[arg(long, requires = "agent_close_stale", value_name = "PREFIX")]
+    title_prefix: Option<String>,
+    /// With --agent-stop or --agent-close-stale: only report what would happen.
+    #[arg(long, requires = "dry_run_owner")]
+    dry_run: bool,
+    /// With --agent-new: nest the new terminal thread under the thread with
+    /// this id. With --agent-close-stale: only threads under that thread.
+    #[arg(
+        long,
+        requires = "parent_owner",
         conflicts_with = "section",
         value_name = "ID"
     )]
@@ -372,6 +385,13 @@ fn build_agent_manage_request(args: &Args) -> Result<Option<CliRequest>> {
             dry_run: args.dry_run,
         }));
     }
+    if args.agent_close_stale {
+        return Ok(Some(CliRequest::CloseStaleAgentThreads {
+            parent: args.parent.clone(),
+            title_prefix: args.title_prefix.clone(),
+            dry_run: args.dry_run,
+        }));
+    }
     if let Some(close) = &args.agent_close {
         let id = close.clone().filter(|id| !id.is_empty());
         anyhow::ensure!(
@@ -399,19 +419,22 @@ fn build_agent_manage_request(args: &Args) -> Result<Option<CliRequest>> {
 }
 
 /// What to print and exit with when the app drops the connection without
-/// replying: it is too old to decode the request. `--agent-stop` reports
-/// "unsupported" (4); never 0, since nothing was stopped.
-fn unanswered_reply(is_agent_stop: bool) -> (&'static str, i32) {
-    if is_agent_stop {
-        (
+/// replying: it is too old to decode the request. The wind-down commands
+/// report "unsupported" (4); never 0, since nothing was stopped or closed.
+fn unanswered_reply(request: Option<&CliRequest>) -> (&'static str, i32) {
+    match request {
+        Some(CliRequest::StopAgentSession { .. }) => (
             "zed: this CPZed build lacks --agent-stop; deploy a build with CPZED-WINDDOWN.",
             4,
-        )
-    } else {
-        (
+        ),
+        Some(CliRequest::CloseStaleAgentThreads { .. }) => (
+            "zed: this CPZed build lacks --agent-close-stale; deploy a build with CPZED-WINDDOWN.",
+            4,
+        ),
+        _ => (
             "zed: the running app did not answer this request; it is probably too old for it. Relaunch CPZed and retry.",
             1,
-        )
+        ),
     }
 }
 
@@ -558,10 +581,62 @@ mod tests {
 
     #[test]
     fn an_app_too_old_for_agent_stop_is_unsupported_not_success() {
-        let (message, status) = unanswered_reply(true);
+        let stop = CliRequest::StopAgentSession {
+            target: "39112c2d".into(),
+            dry_run: false,
+        };
+        let (message, status) = unanswered_reply(Some(&stop));
         assert_eq!(status, 4);
         assert!(message.contains("lacks --agent-stop"));
-        assert_eq!(unanswered_reply(false).1, 1);
+        assert_eq!(unanswered_reply(None).1, 1);
+        assert_eq!(unanswered_reply(Some(&CliRequest::ListAgentThreads)).1, 1);
+    }
+
+    #[test]
+    fn an_app_too_old_for_agent_close_stale_is_unsupported_not_success() {
+        let args = Args::try_parse_from(["zed", "--agent-close-stale"]).unwrap();
+        let request = build_agent_manage_request(&args).unwrap();
+        let (message, status) = unanswered_reply(request.as_ref());
+        assert_eq!(status, 4);
+        assert!(message.contains("lacks --agent-close-stale"));
+    }
+
+    #[test]
+    fn agent_close_stale_flags() {
+        let args = Args::try_parse_from(["zed", "--agent-close-stale"]).unwrap();
+        assert!(matches!(
+            build_agent_manage_request(&args).unwrap(),
+            Some(CliRequest::CloseStaleAgentThreads {
+                parent: None,
+                title_prefix: None,
+                dry_run: false
+            })
+        ));
+        let args = Args::try_parse_from([
+            "zed",
+            "--agent-close-stale",
+            "--parent",
+            "p",
+            "--title-prefix",
+            "gld-",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_agent_manage_request(&args).unwrap(),
+            Some(CliRequest::CloseStaleAgentThreads { parent: Some(p), title_prefix: Some(t), dry_run: true })
+                if p == "p" && t == "gld-"
+        ));
+        for bad in [
+            &["zed", "--title-prefix", "x"][..],
+            &["zed", "--parent", "x"],
+            &["zed", "--agent-close-stale", "--agent-list"],
+            &["zed", "--agent-close-stale", "--agent-stop", "a"],
+            &["zed", "--agent-close-stale", "--agent-close", "a"],
+            &["zed", "--agent-close-stale", "--agent-new"],
+        ] {
+            assert!(Args::try_parse_from(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -1231,10 +1306,7 @@ fn run() -> Result<()> {
                     cwd: env::current_dir().ok(),
                 };
 
-                let is_agent_stop = matches!(
-                    &agent_manage_request,
-                    Some(CliRequest::StopAgentSession { .. })
-                );
+                let unanswered = unanswered_reply(agent_manage_request.as_ref());
                 let expects_agent_reply = agent_manage_request.is_some()
                     || agent_update_request.is_some()
                     || matches!(
@@ -1278,7 +1350,7 @@ fn run() -> Result<()> {
                 // An app built before --agent-close/--agent-rename cannot decode the
                 // request, drops the connection and never replies.
                 if expects_agent_reply && exit_status.lock().is_none() {
-                    let (message, status) = unanswered_reply(is_agent_stop);
+                    let (message, status) = unanswered;
                     eprintln!("{message}");
                     exit_status.lock().replace(status);
                 }

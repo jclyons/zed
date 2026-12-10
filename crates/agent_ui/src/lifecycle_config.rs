@@ -93,6 +93,7 @@ pub fn defaults() -> Value {
         },
         "badges": { "heal": true, "grace_polls": 3 },
         "stop": { "timeout_s": 10, "verify_s": 5 },
+        "close_stale": { "min_stale_s": 120, "boot_grace_s": 600, "skip_keep_list": true },
         "stale_marker": "source-sets",
         "remote_poll_s": 15,
         "machines": {
@@ -514,6 +515,14 @@ pub struct Settings {
     pub stop_timeout: Duration,
     /// `stop.verify_s`: how long to wait for the stopped row to disappear.
     pub stop_verify: Duration,
+    /// `close_stale.min_stale_s`: how long a mark must have been held before
+    /// `--agent-close-stale` closes the thread.
+    pub close_stale_min_stale: Duration,
+    /// `close_stale.boot_grace_s`: host uptime before it closes anything.
+    pub close_stale_boot_grace: Duration,
+    /// `close_stale.skip_keep_list`: leave keep-listed sessions that have no
+    /// stop record to the supervisor.
+    pub close_stale_skip_keep_list: bool,
 }
 
 impl Settings {
@@ -568,6 +577,11 @@ impl Settings {
             badges_grace_polls: number("badges", "grace_polls").min(1000) as u32,
             stop_timeout: Duration::from_secs(number("stop", "timeout_s")),
             stop_verify: Duration::from_secs(number("stop", "verify_s")),
+            close_stale_min_stale: Duration::from_secs(number("close_stale", "min_stale_s")),
+            close_stale_boot_grace: Duration::from_secs(number("close_stale", "boot_grace_s")),
+            close_stale_skip_keep_list: effective["close_stale"]["skip_keep_list"]
+                .as_bool()
+                .unwrap_or(true),
         }
     }
 }
