@@ -147,12 +147,22 @@ pub fn classify(agents_json: Option<&str>, jobs_dir: Option<&Path>, target: &str
     }
 }
 
+/// Whether `agents_json` can vouch that a session is gone: it was fetched and
+/// lists at least one session. A restarting daemon fails or lists none.
+pub fn is_usable_agents_list(agents_json: Option<&str>) -> bool {
+    agents_json
+        .and_then(|json| {
+            serde_json::from_str::<Vec<serde_json::Map<String, serde_json::Value>>>(json).ok()
+        })
+        .is_some_and(|rows| !rows.is_empty())
+}
+
 /// Per-thread debounce of gone-classes.
 #[derive(Default)]
 pub struct Tracker {
     pending: BTreeMap<String, (Class, u8)>,
     /// Since when each thread has continuously carried a stale/stopped mark
-    /// (in memory only: a restart starts over, which only delays a close).
+    /// while the agents list was usable (in memory only: a restart starts over, which only delays a close).
     marked_since: BTreeMap<String, Instant>,
 }
 
@@ -198,6 +208,12 @@ impl Tracker {
         } else if class != Class::Unknown {
             self.marked_since.entry(thread.to_string()).or_insert(now);
         }
+    }
+
+    /// Starts every mark's age over, leaving the marks themselves alone: time
+    /// spent without a usable agents list does not count toward a close.
+    pub fn restart_mark_ages(&mut self) {
+        self.marked_since.clear();
     }
 
     /// How long `thread` has continuously been marked stale or stopped.
