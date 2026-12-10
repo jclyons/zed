@@ -11,12 +11,14 @@ by the machine whose `claude agents --json` lists it; see machines.mbp).
     lifecycle-supervise --dry-run         print decisions, change nothing
     lifecycle-supervise --hold NAME       never restart NAME (hold/<name>)
     lifecycle-supervise --clear NAME      un-park NAME, reset its ledger, drop its hold
+                                          and stop record
     lifecycle-supervise --status [--json] effective settings (+sources), config
-                                          errors, keep-list, ledger, restart section
+                                          errors, keep-list, ledger, restart section,
+                                          stop records
 
 State lives in ~/.claude/cpzed-lifecycle/ (HOME is honoured, tests use a temp
-HOME):  lock, keep.json, OFF, hold/<name>, ledger.json, alerts.log,
-supervise.log.  Job state is read from ~/.claude/jobs/<8hex>/state.json.
+HOME):  lock, keep.json, OFF, hold/<name>, stopped/<8hex>.json, ledger.json,
+alerts.log, supervise.log.  Job state is read from ~/.claude/jobs/<8hex>/state.json.
 
 keep.json: [{"id": "<8hex job id>", "name": ..., "sessionId": ..., "model": ...}].
 It is the only list of sessions that may be restarted; a missing file means
@@ -32,6 +34,10 @@ Per pass, under the lock:
        stopped  state.json "stopped", or the job dir is gone  (NEVER restarted)
        dead     no row (state not "stopped"), or a row with state "failed"
        unknown  CLI failure/garbage, unreadable state.json    (no action)
+     A stop record (stopped/<8hex>.json, written by `zed --agent-stop`; format
+     and void rule as in crates/agent_ui/src/stop_record.rs) turns "dead" into
+     "stopped".  It is void, and removed, once the id's row has a `startedAt`
+     newer than `stopped_at`.  A missing or garbage record is ignored.
   3. Restart ONLY entries seen dead in 2 consecutive passes (the count lives in
      the ledger; live / stopped / unknown resets it; an empty, garbage or failed
      `agents --json` is unknown, never dead: `claude respawn` also restarts
@@ -105,6 +111,7 @@ class Paths:
         self.alerts = os.path.join(self.dir, "alerts.log")
         self.log = os.path.join(self.dir, "supervise.log")
         self.hold = os.path.join(self.dir, "hold")
+        self.stopped = os.path.join(self.dir, "stopped")
         self.jobs = os.path.join(home, ".claude", "jobs")
 
 
@@ -175,8 +182,73 @@ def read_state(paths, job_id):
         return None, "bad"
 
 
+# ---------------------------------------------------------------- stop records
+# Mirrors crates/agent_ui/src/stop_record.rs; keep the two in step.
+
+def record_path(paths, job_id):
+    return os.path.join(paths.stopped, job_id + ".json")
+
+
+def _reject_constant(name):
+    raise ValueError(name)  # NaN / Infinity are not JSON to the Rust reader
+
+
+def read_record(paths, job_id):
+    """The record dict, or None when missing, unreadable, garbage or foreign."""
+    if not ID_RE.fullmatch(job_id):
+        return None
+    try:
+        with open(record_path(paths, job_id), encoding="utf-8") as f:
+            rec = json.load(f, parse_constant=_reject_constant)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(rec, dict) or rec.get("id") != job_id:
+        return None
+    at = rec.get("stopped_at")
+    if type(at) is not int or not 0 <= at < 2 ** 64:
+        return None
+    if any(not isinstance(rec.get(k), (str, type(None))) for k in ("sessionId", "name", "by")):
+        return None
+    return rec
+
+
+def record_is_void(rec, rows):
+    """True when the id's live row started after the stop. No row: not void."""
+    row = next((r for r in rows or [] if r.get("id") == rec["id"]), None)
+    started = (row or {}).get("startedAt")
+    return type(started) in (int, float) and started > rec["stopped_at"]
+
+
+def valid_record(paths, job_id, rows):
+    rec = read_record(paths, job_id)
+    return None if rec is None or record_is_void(rec, rows) else rec
+
+
+def remove_record(paths, job_id):
+    try:
+        os.remove(record_path(paths, job_id))
+        return True
+    except OSError:
+        return False
+
+
+def record_ids(paths):
+    try:
+        names = sorted(os.listdir(paths.stopped))
+    except OSError:
+        return []
+    return [n[:-5] for n in names if n.endswith(".json") and ID_RE.fullmatch(n[:-5])]
+
+
 def classify(paths, entry, rows):
     """-> (class, reason).  Same rules as L1 (designs section 5.1)."""
+    cls, reason = classify_job(paths, entry, rows)
+    if cls == "dead" and valid_record(paths, entry["id"], rows):
+        return "stopped", "stop record"
+    return cls, reason
+
+
+def classify_job(paths, entry, rows):
     if rows is None:
         return "unknown", "claude agents --json failed"
     st, how = read_state(paths, entry["id"])
@@ -353,6 +425,12 @@ def _pass_locked(paths, cfg, out, dry, tag):
         key = ledger_key(e)
         rec = ledger.setdefault(key, {"attempts": [], "parked": False, "name": e.get("name")})
         name = e.get("name") or e["id"]
+        stop = read_record(paths, e["id"])
+        if stop and record_is_void(stop, rows):
+            if not dry:
+                remove_record(paths, e["id"])
+            out.log(f"{tag}{name}: stop record is void (session started since): "
+                    f"{'would clear' if dry else 'cleared'}")
         cls, reason = classify(paths, e, rows)
         # verify earlier restarts that are due (never in dry-run: it writes)
         if not dry:
@@ -417,6 +495,9 @@ def _pass_locked(paths, cfg, out, dry, tag):
         if dup:
             out.log(f"{tag}{name}: duplicate guard: {dup}; skipping")
             continue
+        if valid_record(paths, e["id"], fresh):
+            out.log(f"{tag}{name}: stop record appeared, not restarting")
+            continue
         if os.path.exists(os.path.join(paths.home, lifecycle_config.OFF_REL)):
             out.log(f"{tag}{name}: OFF file appeared, not restarting")
             continue
@@ -472,11 +553,16 @@ def cmd_clear(paths, name):
             cleared = True
     if cleared:
         write_json(paths.ledger, ledger)
+    # keep.json ids cover a record without a name; record names cover a
+    # session that has already left the keep-list.
+    ids |= {i for i in record_ids(paths) if (read_record(paths, i) or {}).get("name") == name}
+    for job_id in sorted(ids):
+        cleared = remove_record(paths, job_id) or cleared
     hold = os.path.join(paths.hold, name)
     if os.path.exists(hold):
         os.remove(hold)
         cleared = True
-    out.log(f"{name}: cleared (park/ledger/hold)" if cleared else f"{name}: nothing to clear")
+    out.log(f"{name}: cleared (park/ledger/hold/stop record)" if cleared else f"{name}: nothing to clear")
     return 0
 
 
@@ -498,7 +584,13 @@ def status_data(paths):
                                   os.path.exists(os.path.join(paths.hold, e["name"]))),
                      "parked": bool(rec.get("parked")),
                      "restarts_in_window": len(window_attempts(rec, cfg, t))})
-    return {"config": {k: res[k] for k in ("effective", "sources", "errors", "warnings",
+    stops = []
+    for job_id in record_ids(paths):
+        rec = read_record(paths, job_id)
+        if rec:
+            stops.append({"id": job_id, "name": rec.get("name"), "stopped_at": rec["stopped_at"],
+                          "by": rec.get("by"), "void": record_is_void(rec, rows)})
+    return {"stop_records": stops, "config": {k: res[k] for k in ("effective", "sources", "errors", "warnings",
                                           "do_nothing", "host", "off", "config_path")},
             "disabled_reason": off_reason(res, paths),
             "keep_list": keep, "ledger": ledger, "restart": cfg["restart"],
@@ -524,6 +616,16 @@ def cmd_status(paths, as_json):
         flags = "".join([" HELD" if k["held"] else "", " PARKED" if k["parked"] else ""])
         print(f"  {k['name']} [{k['id']}] {k['class']} ({k['reason']}){flags} "
               f"restarts_in_window={k['restarts_in_window']}")
+    print("\nstop records:")
+    if not data["stop_records"]:
+        print("  (empty)")
+    for s in data["stop_records"]:
+        try:
+            at = stamp(s["stopped_at"] / 1000)
+        except (OverflowError, ValueError, OSError):
+            at = str(s["stopped_at"])
+        print(f"  {s['name']} [{s['id']}] stopped {at} by {s['by']}"
+              f"{' VOID' if s['void'] else ''}")
     print("\nledger:")
     if not data["ledger"]:
         print("  (empty)")
