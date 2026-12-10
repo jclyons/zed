@@ -92,6 +92,7 @@ pub fn defaults() -> Value {
             "sync_config": true
         },
         "badges": { "heal": true, "grace_polls": 3 },
+        "stop": { "timeout_s": 10, "verify_s": 5 },
         "stale_marker": "source-sets",
         "remote_poll_s": 15,
         "machines": {
@@ -509,6 +510,10 @@ pub struct Settings {
     pub badges_heal: bool,
     /// `badges.grace_polls`: polls the last badges stay with no successor.
     pub badges_grace_polls: u32,
+    /// `stop.timeout_s`: how long `claude stop` may take (`--agent-stop`).
+    pub stop_timeout: Duration,
+    /// `stop.verify_s`: how long to wait for the stopped row to disappear.
+    pub stop_verify: Duration,
 }
 
 impl Settings {
@@ -561,6 +566,8 @@ impl Settings {
             reattach_max_tries: number("thread", "reattach_max_tries").min(100) as u32,
             badges_heal: effective["badges"]["heal"].as_bool().unwrap_or(true),
             badges_grace_polls: number("badges", "grace_polls").min(1000) as u32,
+            stop_timeout: Duration::from_secs(number("stop", "timeout_s")),
+            stop_verify: Duration::from_secs(number("stop", "verify_s")),
         }
     }
 }

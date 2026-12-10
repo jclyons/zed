@@ -23,6 +23,9 @@
 //! a duplicate. Fixing it needs the startup path in `main.rs`, which this
 //! module does not own.
 
+mod stop;
+pub use stop::{StopEnv, handle_stop_agent_session, handle_stop_agent_session_with_env};
+
 use agent_ui::terminal_thread_metadata_store::TerminalThreadMetadataStore;
 use agent_ui::{AgentPanel, AgentPanelEvent, TerminalId};
 use cli::{CliResponse, CliResponseSink, NoMatchBehavior, ParentChange, SectionChange};
@@ -1326,6 +1329,24 @@ async fn close_agent_thread(
         }
     };
 
+    close_known(&known, &store, cx)?;
+
+    Ok(serde_json::json!({
+        "id": known.id.to_string(),
+        "kind": "terminal",
+        "title": known.title,
+        "closed": true,
+        "was_open": known.live.is_some(),
+    })
+    .to_string())
+}
+
+/// Closes one terminal thread and drops its metadata row.
+fn close_known(
+    known: &KnownTerminal,
+    store: &Entity<TerminalThreadMetadataStore>,
+    cx: &mut AsyncApp,
+) -> Result<(), Failure> {
     let terminal_id = known.id;
     if let Some(live) = &known.live {
         // Same call the sidebar's close makes, through the owning window only
@@ -1347,15 +1368,7 @@ async fn close_agent_thread(
     // The panel's close already deletes the metadata entry; this also covers a
     // stale thread of a closed workspace, which has no panel (idempotent).
     cx.update(|cx| store.update(cx, |store, cx| store.delete(terminal_id, cx)));
-
-    Ok(serde_json::json!({
-        "id": terminal_id.to_string(),
-        "kind": "terminal",
-        "title": known.title,
-        "closed": true,
-        "was_open": known.live.is_some(),
-    })
-    .to_string())
+    Ok(())
 }
 
 /// `zed --agent-rename <id> <title>`.
@@ -3581,5 +3594,321 @@ mod tests {
         assert!(row(&d)["section"].is_null());
         // Existing fields are unchanged.
         assert_eq!(row(&a)["kind"], "terminal");
+    }
+
+    /// `--agent-stop`: a temp HOME and a fake `claude` on a temp PATH, run by
+    /// `/bin/sh` (not a login shell). The real `~/.claude`, CLI and sessions
+    /// are never touched. Attach commands are written to the restore store,
+    /// never typed into the test terminals.
+    struct FakeClaude {
+        dir: TestDirs,
+    }
+
+    const FAKE_CLAUDE: &str = r#"#!/bin/sh
+case "$1" in
+agents)
+  [ -f "$FAKE_DIR/agents_fail" ] && exit 1
+  cat "$FAKE_DIR/agents.json" ;;
+stop)
+  echo "$2" >> "$FAKE_DIR/stops"
+  ls "$HOME/.claude/cpzed-lifecycle/stopped" > "$FAKE_DIR/records_at_stop" 2>/dev/null
+  [ -f "$FAKE_DIR/stop_hang" ] && exec sleep 30
+  if [ -f "$FAKE_DIR/stop_fail" ]; then echo "boom: cannot stop" >&2; exit 3; fi
+  [ -f "$FAKE_DIR/stop_keep" ] || echo '[]' > "$FAKE_DIR/agents.json" ;;
+esac
+"#;
+
+    const SESSION: &str = "aaaa1111";
+    const LISTED: &str =
+        r#"[{"id":"aaaa1111","sessionId":"aaaa1111-0000","name":"worker","startedAt":1000}]"#;
+
+    impl FakeClaude {
+        fn new(agents: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir = TestDirs::new("fake-claude");
+            std::fs::create_dir_all(dir.root.join("bin")).unwrap();
+            std::fs::create_dir_all(dir.root.join("home")).unwrap();
+            let program = dir.root.join("bin/claude");
+            std::fs::write(&program, FAKE_CLAUDE).unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let fake = Self { dir };
+            fake.write("agents.json", agents);
+            fake
+        }
+
+        fn write(&self, name: &str, contents: &str) {
+            std::fs::write(self.dir.root.join(name), contents).unwrap();
+        }
+
+        fn read(&self, name: &str) -> String {
+            std::fs::read_to_string(self.dir.root.join(name)).unwrap_or_default()
+        }
+
+        fn home(&self) -> PathBuf {
+            self.dir.root.join("home")
+        }
+
+        fn record(&self) -> Option<agent_ui::stop_record::StopRecord> {
+            agent_ui::stop_record::read(&agent_ui::stop_record::dir(&self.home()), SESSION)
+        }
+
+        fn env(&self) -> StopEnv {
+            let path = |p: PathBuf| p.to_string_lossy().into_owned();
+            StopEnv {
+                shell: "/bin/sh".into(),
+                login: false,
+                vars: vec![
+                    (
+                        "PATH".into(),
+                        format!("{}:/usr/bin:/bin", path(self.dir.root.join("bin"))),
+                    ),
+                    ("HOME".into(), path(self.home())),
+                    ("FAKE_DIR".into(), path(self.dir.root.clone())),
+                ],
+                home: self.home(),
+                agents_timeout: Duration::from_secs(20),
+            }
+        }
+
+        fn lifecycle_config(&self, cx: &mut TestAppContext, json: &str) {
+            let path = agent_ui::lifecycle_config::config_path(&self.home());
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, json).unwrap();
+            cx.update(|cx| {
+                agent_ui::lifecycle_config::init_with(self.home(), Some("test-host".into()), cx)
+            });
+        }
+
+        async fn stop(&self, cx: &mut TestAppContext, target: &str, dry_run: bool) -> Outcome {
+            let sink = CapturingSink::default();
+            let mut async_cx = cx.to_async();
+            handle_stop_agent_session_with_env(
+                target.to_string(),
+                dry_run,
+                self.env(),
+                Timeouts::default(),
+                &sink,
+                &mut async_cx,
+            )
+            .await;
+            cx.run_until_parked();
+            Outcome::from(&sink)
+        }
+    }
+
+    async fn attached_thread(
+        cx: &mut TestAppContext,
+        app_state: &Arc<AppState>,
+        root: &Path,
+        title: &str,
+        command: &str,
+    ) -> String {
+        let id = new_terminal(cx, app_state, root, Some(title)).await;
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let restore = agent_ui::terminal_restore_store::TerminalRestoreStore::init(cx);
+            restore.update(cx, |restore, cx| {
+                let state = agent_ui::terminal_restore_store::TerminalRestoreState {
+                    init_command: Some(command.to_string()),
+                    ..restore.state(&id)
+                };
+                restore.set(&id, state, cx)
+            })
+        });
+        id
+    }
+
+    fn closed_ids(reply: &serde_json::Value) -> Vec<String> {
+        let mut ids: Vec<String> = reply["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|thread| thread["closed"] == json!(true))
+            .map(|thread| thread["id"].as_str().unwrap().to_string())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    #[gpui::test]
+    async fn test_agent_stop_closes_every_matching_local_thread_once(cx: &mut TestAppContext) {
+        let (_dirs, app_state, root, workspace) = project_with_window(cx, "stop").await;
+        let command = "claude attach aaaa1111";
+        let one = attached_thread(cx, &app_state, &root, "worker (bg)", command).await;
+        let two = attached_thread(cx, &app_state, &root, "worker copy", command).await;
+        let other = attached_thread(cx, &app_state, &root, "other", "claude attach bbbb2222").await;
+        let remote = attached_thread(
+            cx,
+            &app_state,
+            &root,
+            "mirror",
+            "ssh -t mbp 'claude attach aaaa1111'",
+        )
+        .await;
+        let fake = FakeClaude::new(LISTED);
+
+        // Dry run: reports, changes nothing.
+        let outcome = fake.stop(cx, SESSION, true).await;
+        assert_eq!(outcome.status, 0, "{outcome:?}");
+        let reply = outcome.stdout.unwrap();
+        assert_eq!(reply["session"]["result"], "would_stop");
+        assert_eq!(reply["threads"].as_array().unwrap().len(), 2);
+        assert!(closed_ids(&reply).is_empty());
+        assert_eq!(fake.read("stops"), "");
+        assert_eq!(fake.record(), None);
+        assert_eq!(terminal_count(cx, &workspace), 4);
+
+        // By thread id: stops the session, closes both local threads.
+        let outcome = fake.stop(cx, &one, false).await;
+        assert_eq!(outcome.status, 0, "{outcome:?}");
+        let reply = outcome.stdout.unwrap();
+        assert_eq!(reply["target"], one.as_str());
+        assert_eq!(reply["dry_run"], false);
+        assert_eq!(reply["session"]["id"], SESSION);
+        assert_eq!(reply["session"]["name"], "worker");
+        assert_eq!(reply["session"]["result"], "stopped");
+        assert_eq!(reply["mirror"], "not_synced");
+        assert!(
+            reply["session"]["record"]
+                .as_str()
+                .unwrap()
+                .ends_with("cpzed-lifecycle/stopped/aaaa1111.json")
+        );
+        let mut expected = vec![one.clone(), two.clone()];
+        expected.sort();
+        assert_eq!(closed_ids(&reply), expected);
+        assert_eq!(fake.read("stops"), "aaaa1111\n");
+        // The record existed before `claude stop` ran.
+        assert_eq!(fake.read("records_at_stop"), "aaaa1111.json\n");
+        let record = fake.record().unwrap();
+        assert_eq!(record.name.as_deref(), Some("worker"));
+        assert_eq!(record.session_id.as_deref(), Some("aaaa1111-0000"));
+        let mut left = stored_ids(cx);
+        left.sort();
+        let mut expected = vec![other, remote];
+        expected.sort();
+        assert_eq!(left, expected);
+        assert_eq!(terminal_count(cx, &workspace), 2);
+
+        // Again, by session id: nothing left to do, same record.
+        let outcome = fake.stop(cx, SESSION, false).await;
+        assert_eq!(outcome.status, 0, "{outcome:?}");
+        let reply = outcome.stdout.unwrap();
+        assert_eq!(reply["session"]["result"], "already_gone");
+        assert_eq!(reply["threads"], json!([]));
+        assert_eq!(fake.read("stops"), "aaaa1111\n");
+        assert_eq!(fake.record(), Some(record));
+    }
+
+    #[gpui::test]
+    async fn test_agent_stop_failures_close_nothing_and_leave_no_record(cx: &mut TestAppContext) {
+        let (_dirs, app_state, root, workspace) = project_with_window(cx, "stopfail").await;
+        let id = attached_thread(cx, &app_state, &root, "w", "claude attach aaaa1111").await;
+        let check = |outcome: Outcome, status: i32| {
+            assert_eq!(outcome.status, status, "{outcome:?}");
+            outcome
+        };
+
+        // Liveness unknown: the fetch fails, or prints something else.
+        let fake = FakeClaude::new("not json");
+        check(fake.stop(cx, SESSION, false).await, 9);
+        fake.write("agents.json", LISTED);
+        fake.write("agents_fail", "");
+        check(fake.stop(cx, &id, false).await, 9);
+        assert_eq!(fake.read("stops"), "");
+        assert_eq!(fake.record(), None);
+
+        // `claude stop` fails.
+        let fake = FakeClaude::new(LISTED);
+        fake.write("stop_fail", "");
+        let outcome = check(fake.stop(cx, SESSION, false).await, 10);
+        let reply = outcome.stdout.unwrap();
+        assert_eq!(reply["session"]["result"], "stop_failed");
+        assert_eq!(reply["session"]["stderr"], "boom: cannot stop");
+        assert_eq!(reply["threads"], json!([]));
+        assert_eq!(fake.record(), None);
+
+        // The row persists; `stop.verify_s` = 1 instead of the default 5.
+        let fake = FakeClaude::new(LISTED);
+        fake.write("stop_keep", "");
+        fake.lifecycle_config(cx, r#"{"stop":{"verify_s":1}}"#);
+        let started = std::time::Instant::now();
+        let outcome = check(fake.stop(cx, SESSION, false).await, 10);
+        assert!(outcome.stderr.contains("still listed"), "{outcome:?}");
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        assert_eq!(fake.record(), None);
+
+        // `claude stop` hangs; `stop.timeout_s` = 1 instead of the default 10.
+        let fake = FakeClaude::new(LISTED);
+        fake.write("stop_hang", "");
+        fake.lifecycle_config(cx, r#"{"stop":{"timeout_s":1}}"#);
+        let started = std::time::Instant::now();
+        let outcome = check(fake.stop(cx, SESSION, false).await, 10);
+        assert!(outcome.stderr.contains("timed out"), "{outcome:?}");
+        assert!(started.elapsed() < Duration::from_secs(8));
+        assert_eq!(fake.record(), None);
+
+        assert_eq!(stored_ids(cx), [id]);
+        assert_eq!(terminal_count(cx, &workspace), 1);
+    }
+
+    #[gpui::test]
+    async fn test_agent_stop_refuses_remote_and_unknown_targets(cx: &mut TestAppContext) {
+        let (_dirs, app_state, root, _workspace) = project_with_window(cx, "stopremote").await;
+        let remote = attached_thread(
+            cx,
+            &app_state,
+            &root,
+            "mbp",
+            r#"ssh -t mbp 'zsh -lc "claude attach cccc3333"'"#,
+        )
+        .await;
+        let plain = new_terminal(cx, &app_state, &root, None).await;
+        let named =
+            attached_thread(cx, &app_state, &root, "n", "claude attach cpzed-reviewer").await;
+        let fake = FakeClaude::new("[]");
+
+        for target in [remote.as_str(), "cccc3333"] {
+            let outcome = fake.stop(cx, target, false).await;
+            assert_eq!(outcome.status, 8, "{target}: {outcome:?}");
+            assert!(
+                outcome.stderr.contains("ssh mbp zed --agent-stop cccc3333"),
+                "{outcome:?}"
+            );
+        }
+        let unknown = uuid::Uuid::new_v4().to_string();
+        for target in ["nope", "AAAA1111", "aaaa11112", &plain, &named, &unknown] {
+            let outcome = fake.stop(cx, target, false).await;
+            assert_eq!(outcome.status, 3, "{target}: {outcome:?}");
+        }
+        assert_eq!(fake.read("stops"), "");
+        assert!(!agent_ui::stop_record::dir(&fake.home()).exists());
+        assert_eq!(stored_ids(cx).len(), 3);
+    }
+
+    /// A session that is already gone still gets a record (named from its job
+    /// state, so `--clear NAME` finds it) and its threads are closed.
+    #[gpui::test]
+    async fn test_agent_stop_of_a_gone_session_records_and_closes(cx: &mut TestAppContext) {
+        let (_dirs, app_state, root, _workspace) = project_with_window(cx, "stopgone").await;
+        let id = attached_thread(cx, &app_state, &root, "w", "claude attach aaaa1111").await;
+        let fake = FakeClaude::new("[]");
+        let job = fake.home().join(".claude/jobs/aaaa1111");
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::write(
+            job.join("state.json"),
+            r#"{"state":"done","name":"worker"}"#,
+        )
+        .unwrap();
+
+        let outcome = fake.stop(cx, SESSION, false).await;
+        assert_eq!(outcome.status, 0, "{outcome:?}");
+        let reply = outcome.stdout.unwrap();
+        assert_eq!(reply["session"]["result"], "already_gone");
+        assert_eq!(closed_ids(&reply), [id]);
+        assert_eq!(fake.record().unwrap().name.as_deref(), Some("worker"));
+        assert_eq!(fake.read("stops"), "");
     }
 }
