@@ -288,6 +288,27 @@
         }
       }
     },
+    "close_stale": {
+      "type": "object",
+      "properties": {
+        "min_stale_s": {
+          "type": "integer",
+          "default": 120,
+          "minimum": 10,
+          "maximum": 86400
+        },
+        "boot_grace_s": {
+          "type": "integer",
+          "default": 600,
+          "minimum": 0,
+          "maximum": 86400
+        },
+        "skip_keep_list": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
     "stale_marker": {
       "type": "string",
       "enum": [

@@ -150,6 +150,14 @@ pub enum CliRequest {
         target: String,
         dry_run: bool,
     },
+    /// `--agent-close-stale [--parent <id>] [--title-prefix <p>] [--dry-run]`:
+    /// close the terminal threads whose session is gone. Appended last
+    /// (index 12).
+    CloseStaleAgentThreads {
+        parent: Option<String>,
+        title_prefix: Option<String>,
+        dry_run: bool,
+    },
 }
 
 /// Most badges one thread can carry.
@@ -490,6 +498,40 @@ mod tests {
                     if target == "39112c2d" && d == dry_run
             ));
         }
+    }
+
+    /// Close-stale is appended at 12: golden bytes and a bincode round trip.
+    #[test]
+    fn close_stale_variant_is_appended_with_stable_wire_bytes() {
+        let request = CliRequest::CloseStaleAgentThreads {
+            parent: Some("p".into()),
+            title_prefix: None,
+            dry_run: true,
+        };
+        let mut expected = 12u32.to_le_bytes().to_vec();
+        expected.push(1); // parent: Some
+        expected.extend(bincode_string("p"));
+        expected.push(0); // title_prefix: None
+        expected.push(1); // dry_run
+        let bytes = bincode::serialize(&request).unwrap();
+        assert_eq!(bytes, expected);
+        assert!(matches!(
+            bincode::deserialize::<CliRequest>(&bytes).unwrap(),
+            CliRequest::CloseStaleAgentThreads { parent: Some(p), title_prefix: None, dry_run: true }
+                if p == "p"
+        ));
+
+        let request = CliRequest::CloseStaleAgentThreads {
+            parent: None,
+            title_prefix: Some("gld-".into()),
+            dry_run: false,
+        };
+        let mut expected = 12u32.to_le_bytes().to_vec();
+        expected.push(0); // parent: None
+        expected.push(1); // title_prefix: Some
+        expected.extend(bincode_string("gld-"));
+        expected.push(0); // dry_run
+        assert_eq!(bincode::serialize(&request).unwrap(), expected);
     }
 
     #[test]

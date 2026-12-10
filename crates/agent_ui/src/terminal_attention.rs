@@ -195,6 +195,10 @@ pub struct TerminalAttention {
 }
 
 impl TerminalAttention {
+    pub fn lifecycle(&self) -> &crate::terminal_lifecycle::Tracker {
+        &self.lifecycle
+    }
+
     pub fn lifecycle_mut(&mut self) -> &mut crate::terminal_lifecycle::Tracker {
         &mut self.lifecycle
     }

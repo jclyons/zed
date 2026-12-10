@@ -88,7 +88,22 @@ pub fn agents_json(shell: &str, login: bool) -> Option<String> {
 /// [`agents_json`] with an explicit timeout (the 5 s attention poll uses 3 s).
 #[allow(clippy::disallowed_methods)]
 pub fn agents_json_with_timeout(shell: &str, login: bool, timeout: Duration) -> Option<String> {
-    run_with_timeout(agents_command(shell, login), timeout)
+    agents_json_with_env(shell, login, &[], timeout)
+}
+
+/// The one `claude agents --json` fetch (poller, `--agent-stop`,
+/// `--agent-close-stale`). `vars` are extra environment variables (tests put a
+/// fake `claude` on a temp PATH). Blocking: call off the UI thread.
+#[allow(clippy::disallowed_methods)]
+pub fn agents_json_with_env(
+    shell: &str,
+    login: bool,
+    vars: &[(String, String)],
+    timeout: Duration,
+) -> Option<String> {
+    let mut command = agents_command(shell, login);
+    command.envs(vars.iter().map(|(key, value)| (key, value)));
+    run_with_timeout(command, timeout)
 }
 
 /// The exact command the poller runs. Split out so tests can run the REAL

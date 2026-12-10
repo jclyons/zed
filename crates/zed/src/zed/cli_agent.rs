@@ -23,8 +23,14 @@
 //! a duplicate. Fixing it needs the startup path in `main.rs`, which this
 //! module does not own.
 
+mod close_stale;
 mod stop;
-pub use stop::{StopEnv, handle_stop_agent_session, handle_stop_agent_session_with_env};
+pub use close_stale::handle_close_stale_agent_threads;
+#[cfg(test)]
+use close_stale::handle_close_stale_agent_threads_with_env;
+pub use stop::handle_stop_agent_session;
+#[cfg(test)]
+use stop::{StopEnv, handle_stop_agent_session_with_env};
 
 use agent_ui::terminal_thread_metadata_store::TerminalThreadMetadataStore;
 use agent_ui::{AgentPanel, AgentPanelEvent, TerminalId};
@@ -3596,6 +3602,9 @@ mod tests {
         assert_eq!(row(&a)["kind"], "terminal");
     }
 
+    use agent_ui::terminal_attention::TerminalAttention;
+    use agent_ui::terminal_lifecycle::Class;
+
     /// `--agent-stop`: a temp HOME and a fake `claude` on a temp PATH, run by
     /// `/bin/sh` (not a login shell). The real `~/.claude`, CLI and sessions
     /// are never touched. Attach commands are written to the restore store,
@@ -3607,17 +3616,24 @@ mod tests {
     const FAKE_CLAUDE: &str = r#"#!/bin/sh
 case "$1" in
 agents)
-  [ -f "$FAKE_DIR/agents_fail" ] && exit 1
+  if [ -f "$FAKE_DIR/agents_fail" ]; then cat "$FAKE_DIR/agents.json"; exit 1; fi
   cat "$FAKE_DIR/agents.json" ;;
 stop)
   echo "$2" >> "$FAKE_DIR/stops"
   ls "$HOME/.claude/cpzed-lifecycle/stopped" > "$FAKE_DIR/records_at_stop" 2>/dev/null
   [ -f "$FAKE_DIR/stop_hang" ] && exec sleep 30
   if [ -f "$FAKE_DIR/stop_fail" ]; then echo "boom: cannot stop" >&2; exit 3; fi
-  [ -f "$FAKE_DIR/stop_keep" ] || echo '[]' > "$FAKE_DIR/agents.json" ;;
+  [ -f "$FAKE_DIR/stop_blinds" ] && : > "$FAKE_DIR/agents_fail"
+  if [ -f "$FAKE_DIR/stop_empties" ]; then
+    echo '[]' > "$FAKE_DIR/agents.json"
+  elif [ ! -f "$FAKE_DIR/stop_keep" ]; then
+    echo '[{"id":"ffff0000","sessionId":"ffff0000-0000"}]' > "$FAKE_DIR/agents.json"
+  fi ;;
 esac
 "#;
 
+    /// Another session only: the list is readable and `SESSION` is not in it.
+    const OTHERS: &str = r#"[{"id":"ffff0000","sessionId":"ffff0000-0000","name":"other"}]"#;
     const SESSION: &str = "aaaa1111";
     const LISTED: &str =
         r#"[{"id":"aaaa1111","sessionId":"aaaa1111-0000","name":"worker","startedAt":1000}]"#;
@@ -3667,6 +3683,7 @@ esac
                 ],
                 home: self.home(),
                 agents_timeout: Duration::from_secs(20),
+                uptime: Some(Duration::from_secs(3600)),
             }
         }
 
@@ -3868,7 +3885,7 @@ esac
         let plain = new_terminal(cx, &app_state, &root, None).await;
         let named =
             attached_thread(cx, &app_state, &root, "n", "claude attach cpzed-reviewer").await;
-        let fake = FakeClaude::new("[]");
+        let fake = FakeClaude::new(OTHERS);
 
         for target in [remote.as_str(), "cccc3333"] {
             let outcome = fake.stop(cx, target, false).await;
@@ -3894,7 +3911,7 @@ esac
     async fn test_agent_stop_of_a_gone_session_records_and_closes(cx: &mut TestAppContext) {
         let (_dirs, app_state, root, _workspace) = project_with_window(cx, "stopgone").await;
         let id = attached_thread(cx, &app_state, &root, "w", "claude attach aaaa1111").await;
-        let fake = FakeClaude::new("[]");
+        let fake = FakeClaude::new(OTHERS);
         let job = fake.home().join(".claude/jobs/aaaa1111");
         std::fs::create_dir_all(&job).unwrap();
         std::fs::write(
@@ -3910,5 +3927,478 @@ esac
         assert_eq!(closed_ids(&reply), [id]);
         assert_eq!(fake.record().unwrap().name.as_deref(), Some("worker"));
         assert_eq!(fake.read("stops"), "");
+    }
+
+    /// An empty list (daemon restarting, fresh boot) or a session that moved
+    /// to another job is never `already_gone`: nothing is recorded or closed.
+    #[gpui::test]
+    async fn test_agent_stop_never_reads_unknown_or_moved_as_gone(cx: &mut TestAppContext) {
+        let (_dirs, app_state, root, workspace) = project_with_window(cx, "stopmoved").await;
+        let id = attached_thread(cx, &app_state, &root, "w", "claude attach aaaa1111").await;
+        let unchanged = |fake: &FakeClaude, outcome: &Outcome| {
+            assert_eq!(outcome.status, 9, "{outcome:?}");
+            assert_eq!(outcome.stdout, None);
+            assert_eq!(fake.record(), None);
+            assert_eq!(fake.read("stops"), "");
+        };
+
+        let fake = FakeClaude::new("[]");
+        for dry_run in [false, true] {
+            let outcome = fake.stop(cx, SESSION, dry_run).await;
+            unchanged(&fake, &outcome);
+        }
+
+        // The job's sessionId is listed under another job id.
+        let fake = FakeClaude::new(r#"[{"id":"bbbb2222","sessionId":"sess-1"}]"#);
+        let job = fake.home().join(".claude/jobs/aaaa1111");
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::write(job.join("state.json"), r#"{"sessionId":"sess-1"}"#).unwrap();
+        let outcome = fake.stop(cx, SESSION, false).await;
+        unchanged(&fake, &outcome);
+        assert!(
+            outcome.stderr.contains("--agent-stop bbbb2222"),
+            "{outcome:?}"
+        );
+
+        // No job dir: a listed sessionId that starts with the old job id.
+        let fake = FakeClaude::new(r#"[{"id":"cccc3333","sessionId":"aaaa1111-0000"}]"#);
+        let outcome = fake.stop(cx, &id, false).await;
+        unchanged(&fake, &outcome);
+        assert!(outcome.stderr.contains("cccc3333"), "{outcome:?}");
+
+        // A list printed by a failing `claude agents` is not trusted.
+        let fake = FakeClaude::new(OTHERS);
+        fake.write("agents_fail", "");
+        let outcome = fake.stop(cx, SESSION, false).await;
+        unchanged(&fake, &outcome);
+
+        assert_eq!(stored_ids(cx), [id]);
+        assert_eq!(terminal_count(cx, &workspace), 1);
+    }
+
+    /// `claude stop` exits 0: with an unreadable list afterwards the record
+    /// stays (nothing may restart it) and no thread is closed; an empty list
+    /// afterwards (it was the only session) confirms the stop.
+    #[gpui::test]
+    async fn test_agent_stop_unconfirmed_keeps_the_record(cx: &mut TestAppContext) {
+        let (_dirs, app_state, root, workspace) = project_with_window(cx, "stopblind").await;
+        let id = attached_thread(cx, &app_state, &root, "w", "claude attach aaaa1111").await;
+        let fake = FakeClaude::new(LISTED);
+        fake.write("stop_blinds", "");
+        fake.lifecycle_config(cx, r#"{"stop":{"verify_s":0}}"#);
+        let outcome = fake.stop(cx, SESSION, false).await;
+        assert_eq!(outcome.status, 10, "{outcome:?}");
+        let reply = outcome.stdout.unwrap();
+        assert_eq!(reply["session"]["result"], "stop_unconfirmed");
+        assert!(reply["session"]["record"].as_str().is_some());
+        assert_eq!(reply["threads"], json!([]));
+        assert!(fake.record().is_some());
+        assert_eq!(stored_ids(cx), std::slice::from_ref(&id));
+
+        let fake = FakeClaude::new(LISTED);
+        fake.write("stop_empties", "");
+        let outcome = fake.stop(cx, SESSION, false).await;
+        assert_eq!(outcome.status, 0, "{outcome:?}");
+        assert_eq!(closed_ids(&outcome.stdout.unwrap()), [id]);
+        assert_eq!(terminal_count(cx, &workspace), 0);
+    }
+
+    // ---- CPZED-W4: --agent-close-stale -------------------------------------------
+
+    /// Two polls that find these threads' sessions in `class`, through the
+    /// real marking code (test clock).
+    fn poll(cx: &mut TestAppContext, threads: &[&str], class: Class) {
+        let classes: Vec<_> = threads.iter().map(|thread| (*thread, class)).collect();
+        poll_each(cx, &classes);
+    }
+
+    /// Like the real poller, one call covers every thread: a thread left out
+    /// loses its mark's clock.
+    fn poll_each(cx: &mut TestAppContext, threads: &[(&str, Class)]) {
+        cx.update(|cx| {
+            let attention = TerminalAttention::init(cx);
+            let classes = threads
+                .iter()
+                .map(|(thread, class)| (thread.to_string(), *class))
+                .collect();
+            for _ in 0..2 {
+                agent_ui::terminal_lifecycle::apply(&attention, &classes, cx);
+            }
+        });
+        cx.run_until_parked();
+    }
+
+    fn pass(cx: &mut TestAppContext, seconds: u64) {
+        cx.executor().advance_clock(Duration::from_secs(seconds));
+        cx.run_until_parked();
+    }
+
+    impl FakeClaude {
+        fn job(&self, id: &str, state_json: &str) {
+            let dir = self.home().join(".claude/jobs").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("state.json"), state_json).unwrap();
+        }
+
+        fn keep(&self, json: &str) {
+            let dir = self.home().join(".claude/cpzed-lifecycle");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("keep.json"), json).unwrap();
+        }
+
+        fn stop_record(&self, id: &str) {
+            use agent_ui::stop_record::{BY_AGENT_STOP, StopRecord, dir, write};
+            write(
+                &dir(&self.home()),
+                &StopRecord::new(id, None, None, BY_AGENT_STOP),
+            )
+            .unwrap();
+        }
+
+        async fn close_stale_with(
+            &self,
+            cx: &mut TestAppContext,
+            parent: Option<&str>,
+            title_prefix: Option<&str>,
+            dry_run: bool,
+            env: StopEnv,
+        ) -> Outcome {
+            let sink = CapturingSink::default();
+            let mut async_cx = cx.to_async();
+            handle_close_stale_agent_threads_with_env(
+                parent.map(str::to_string),
+                title_prefix.map(str::to_string),
+                dry_run,
+                env,
+                Timeouts::default(),
+                &sink,
+                &mut async_cx,
+            )
+            .await;
+            cx.run_until_parked();
+            Outcome::from(&sink)
+        }
+
+        async fn close_stale(&self, cx: &mut TestAppContext) -> serde_json::Value {
+            let outcome = self
+                .close_stale_with(cx, None, None, false, self.env())
+                .await;
+            assert_eq!(outcome.status, 0, "{outcome:?}");
+            outcome.stdout.unwrap()
+        }
+    }
+
+    fn ids_in(reply: &serde_json::Value, key: &str) -> Vec<String> {
+        let mut ids: Vec<String> = reply[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap().to_string())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    fn reason(reply: &serde_json::Value, id: &str) -> String {
+        reply["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .and_then(|row| row["reason"].as_str())
+            .unwrap_or("not skipped")
+            .to_string()
+    }
+
+    fn sorted(ids: &[&String]) -> Vec<String> {
+        let mut ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+        ids.sort();
+        ids
+    }
+
+    /// Every thread is long marked stale; the list, the uptime and the
+    /// keep-list file alone decide whether anything may be closed.
+    #[gpui::test]
+    async fn test_close_stale_refuses_when_liveness_is_unknown(cx: &mut TestAppContext) {
+        let (_dirs, app_state, root, workspace) = project_with_window(cx, "csguard").await;
+        let one = attached_thread(cx, &app_state, &root, "a", "claude attach aaaa1111").await;
+        let two = attached_thread(cx, &app_state, &root, "b", "claude attach bbbb2222").await;
+        poll(cx, &[&one, &two], Class::Dead);
+        pass(cx, 3600);
+
+        // The reboot case (empty list), a failing CLI and garbage.
+        for (agents, fails) in [
+            ("[]", false),
+            (OTHERS, true),
+            ("nope", false),
+            ("[1]", false),
+        ] {
+            let fake = FakeClaude::new(agents);
+            if fails {
+                fake.write("agents_fail", "");
+            }
+            for dry_run in [false, true] {
+                let outcome = fake
+                    .close_stale_with(cx, None, None, dry_run, fake.env())
+                    .await;
+                assert_eq!(outcome.status, 9, "{agents}: {outcome:?}");
+                assert_eq!(outcome.stdout, None);
+            }
+        }
+
+        // Boot grace: 600 s by default, `boot_grace_s` otherwise.
+        let fake = FakeClaude::new(OTHERS);
+        fake.job(SESSION, r#"{"state":"done"}"#);
+        fake.job("bbbb2222", r#"{"state":"done"}"#);
+        let up = |seconds| StopEnv {
+            uptime: Some(Duration::from_secs(seconds)),
+            ..fake.env()
+        };
+        let outcome = fake.close_stale_with(cx, None, None, false, up(599)).await;
+        assert_eq!(outcome.status, 9, "{outcome:?}");
+        assert!(outcome.stderr.contains("boot_grace"), "{outcome:?}");
+
+        // A keep-list that cannot be read protects everyone.
+        fake.keep("{{");
+        let outcome = fake.close_stale_with(cx, None, None, false, up(600)).await;
+        assert_eq!(outcome.status, 9, "{outcome:?}");
+        assert_eq!(terminal_count(cx, &workspace), 2);
+        assert_eq!(stored_ids(cx).len(), 2);
+
+        fake.keep("[]");
+        fake.lifecycle_config(cx, r#"{"close_stale":{"boot_grace_s":30}}"#);
+        let outcome = fake.close_stale_with(cx, None, None, false, up(29)).await;
+        assert_eq!(outcome.status, 9, "{outcome:?}");
+        let outcome = fake.close_stale_with(cx, None, None, false, up(31)).await;
+        assert_eq!(outcome.status, 0, "{outcome:?}");
+        assert_eq!(
+            ids_in(&outcome.stdout.unwrap(), "closed"),
+            sorted(&[&one, &two])
+        );
+        assert_eq!(terminal_count(cx, &workspace), 0);
+    }
+
+    /// Only a mark held for `min_stale_s` counts.
+    #[gpui::test]
+    async fn test_close_stale_needs_a_mark_held_long_enough(cx: &mut TestAppContext) {
+        let (_dirs, app_state, root, workspace) = project_with_window(cx, "csrecent").await;
+        let id = attached_thread(cx, &app_state, &root, "w", "claude attach aaaa1111").await;
+        let fake = FakeClaude::new(OTHERS);
+        fake.job(SESSION, r#"{"state":"done"}"#);
+
+        // Gone from the list, but the poller has not marked it.
+        let reply = fake.close_stale(cx).await;
+        assert_eq!(reason(&reply, &id), "too_recent");
+
+        // The default is 120 s; an unknown poll does not restart the clock.
+        // Wide margins: the test clock can run ahead while real I/O is slow.
+        poll(cx, &[&id], Class::Dead);
+        pass(cx, 60);
+        poll(cx, &[&id], Class::Unknown);
+        let reply = fake.close_stale(cx).await;
+        assert_eq!(reason(&reply, &id), "too_recent", "{reply}");
+        assert_eq!(terminal_count(cx, &workspace), 1);
+
+        pass(cx, 61);
+        let reply = fake.close_stale(cx).await;
+        assert_eq!(ids_in(&reply, "closed"), std::slice::from_ref(&id));
+        assert_eq!(reply["closed"][0]["session"], SESSION);
+        assert_eq!(reply["closed"][0]["class"], "dead");
+        assert!(reply["closed"][0]["stale_for_s"].as_u64().unwrap() >= 121);
+        assert_eq!(reply["agents_rows"], 1);
+        assert_eq!(reply["skipped"], json!([]));
+        assert!(stored_ids(cx).is_empty());
+
+        // `min_stale_s` = 1000; a poll that finds the session alive starts
+        // the clock over (800 + 800 s would otherwise be enough).
+        let id = attached_thread(cx, &app_state, &root, "w", "claude attach aaaa1111").await;
+        fake.lifecycle_config(cx, r#"{"close_stale":{"min_stale_s":1000}}"#);
+        poll(cx, &[&id], Class::Dead);
+        pass(cx, 800);
+        poll(cx, &[&id], Class::Live);
+        poll(cx, &[&id], Class::Dead);
+        pass(cx, 800);
+        let reply = fake.close_stale(cx).await;
+        assert_eq!(reason(&reply, &id), "too_recent", "{reply}");
+        pass(cx, 201);
+        let reply = fake.close_stale(cx).await;
+        assert_eq!(ids_in(&reply, "closed"), std::slice::from_ref(&id));
+
+        // `min_stale_s` = 30: closed well before the default would.
+        let id = attached_thread(cx, &app_state, &root, "w", "claude attach aaaa1111").await;
+        fake.lifecycle_config(cx, r#"{"close_stale":{"min_stale_s":30}}"#);
+        poll(cx, &[&id], Class::Dead);
+        pass(cx, 31);
+        let reply = fake.close_stale(cx).await;
+        assert_eq!(ids_in(&reply, "closed"), [id]);
+    }
+
+    /// Every other candidate is reported with its reason, and a dry run
+    /// closes nothing.
+    #[gpui::test]
+    async fn test_close_stale_reports_what_it_skips(cx: &mut TestAppContext) {
+        let (_dirs, app_state, root, workspace) = project_with_window(cx, "csskip").await;
+        let dead = attached_thread(cx, &app_state, &root, "d", "claude attach aaaa1111").await;
+        let live = attached_thread(cx, &app_state, &root, "l", "claude attach ffff0000").await;
+        let named = attached_thread(cx, &app_state, &root, "n", "claude attach other").await;
+        let moved = attached_thread(cx, &app_state, &root, "m", "claude attach bbbb2222").await;
+        let unknown = attached_thread(cx, &app_state, &root, "u", "claude attach cccc3333").await;
+        let remote = attached_thread(
+            cx,
+            &app_state,
+            &root,
+            "r",
+            "ssh -t mbp 'claude attach aaaa1111'",
+        )
+        .await;
+        let plain = new_terminal(cx, &app_state, &root, Some("p")).await;
+        let command = attached_thread(cx, &app_state, &root, "c", "cargo test").await;
+        let fake = FakeClaude::new(OTHERS);
+        fake.job(SESSION, r#"{"state":"done"}"#);
+        fake.job("bbbb2222", r#"{"sessionId":"ffff0000-0000"}"#);
+        fake.job("cccc3333", "{{garbage");
+        // All marked, so only the fresh checks keep the others open.
+        let all = [
+            &dead, &live, &named, &moved, &unknown, &remote, &plain, &command,
+        ];
+        let all: Vec<&str> = all.iter().map(|id| id.as_str()).collect();
+        poll(cx, &all, Class::Dead);
+        pass(cx, 121);
+
+        let outcome = fake
+            .close_stale_with(cx, None, None, true, fake.env())
+            .await;
+        assert_eq!(outcome.status, 0, "{outcome:?}");
+        let reply = outcome.stdout.unwrap();
+        assert_eq!(reply["dry_run"], true);
+        assert_eq!(reply["closed"], json!([]));
+        assert_eq!(ids_in(&reply, "would_close"), std::slice::from_ref(&dead));
+        assert_eq!(terminal_count(cx, &workspace), 8);
+
+        let reply = fake.close_stale(cx).await;
+        assert_eq!(ids_in(&reply, "closed"), std::slice::from_ref(&dead));
+        for (id, expected) in [
+            (&live, "live"),
+            (&named, "live"),
+            (&moved, "live"),
+            (&unknown, "unknown"),
+            (&remote, "remote"),
+            (&plain, "not_attach"),
+            (&command, "not_attach"),
+        ] {
+            assert_eq!(reason(&reply, id), expected, "{reply}");
+        }
+        assert_eq!(terminal_count(cx, &workspace), 7);
+        assert!(!stored_ids(cx).contains(&dead));
+        assert_eq!(fake.read("stops"), "");
+    }
+
+    /// W-b: keep-listed sessions are the supervisor's unless deliberately
+    /// stopped; `skip_keep_list: false` closes them too.
+    #[gpui::test]
+    async fn test_close_stale_keep_list(cx: &mut TestAppContext) {
+        let (_dirs, app_state, root, _workspace) = project_with_window(cx, "cskeep").await;
+        let by_id = attached_thread(cx, &app_state, &root, "i", "claude attach aaaa1111").await;
+        let by_name = attached_thread(cx, &app_state, &root, "n", "claude attach cpzed-sre").await;
+        let by_session =
+            attached_thread(cx, &app_state, &root, "s", "claude attach bbbb2222").await;
+        let stopped = attached_thread(cx, &app_state, &root, "x", "claude attach cccc3333").await;
+        let fake = FakeClaude::new(OTHERS);
+        for id in [SESSION, "cccc3333", "dddd4444"] {
+            fake.job(id, r#"{"state":"done"}"#);
+        }
+        fake.job("bbbb2222", r#"{"sessionId":"sess-kept"}"#);
+        fake.keep(
+            r#"[{"id":"aaaa1111","name":"a"},
+                {"id":"eeee5555","name":"cpzed-sre"},
+                {"id":"9999aaaa","sessionId":"sess-kept"},
+                {"id":"cccc3333","name":"c"}]"#,
+        );
+        fake.stop_record("cccc3333");
+        // `on_stopped = close` would close the stopped one at its mark.
+        fake.lifecycle_config(cx, r#"{"thread":{"on_stopped":"marker"}}"#);
+        agent_ui::lifecycle_config::refresh(&mut cx.to_async()).await;
+        poll_each(
+            cx,
+            &[
+                (&by_id, Class::Dead),
+                (&by_name, Class::Dead),
+                (&by_session, Class::Dead),
+                (&stopped, Class::Stopped),
+            ],
+        );
+        pass(cx, 121);
+
+        let reply = fake.close_stale(cx).await;
+        assert_eq!(
+            ids_in(&reply, "closed"),
+            std::slice::from_ref(&stopped),
+            "{reply}"
+        );
+        assert_eq!(reply["closed"][0]["class"], "stopped");
+        for id in [&by_id, &by_name, &by_session] {
+            assert_eq!(reason(&reply, id), "keep_list", "{reply}");
+        }
+
+        fake.lifecycle_config(cx, r#"{"close_stale":{"skip_keep_list":false}}"#);
+        let reply = fake.close_stale(cx).await;
+        assert_eq!(
+            ids_in(&reply, "closed"),
+            sorted(&[&by_id, &by_name, &by_session])
+        );
+    }
+
+    #[gpui::test]
+    async fn test_close_stale_filters_by_parent_and_title_prefix(cx: &mut TestAppContext) {
+        let (_dirs, app_state, root, _workspace) = project_with_window(cx, "csfilter").await;
+        let command = "claude attach aaaa1111";
+        let parent = attached_thread(cx, &app_state, &root, "gld-manager", command).await;
+        let child = attached_thread(cx, &app_state, &root, "gld-1", command).await;
+        let grandchild = attached_thread(cx, &app_state, &root, "helper", command).await;
+        let outside = attached_thread(cx, &app_state, &root, "gld-2", command).await;
+        let unrelated = attached_thread(cx, &app_state, &root, "cpzed-gld-3", command).await;
+        for (id, above) in [(&child, &parent), (&grandchild, &child)] {
+            let outcome =
+                update_thread_request(cx, id, Some(ParentChange::Set(above.clone())), None).await;
+            assert_eq!(outcome.status, 0, "{outcome:?}");
+        }
+        let fake = FakeClaude::new(OTHERS);
+        fake.job(SESSION, r#"{"state":"done"}"#);
+        let all = [&parent, &child, &grandchild, &outside, &unrelated];
+        let all: Vec<&str> = all.iter().map(|id| id.as_str()).collect();
+        // The mark puts `[stale] ` in front of every title.
+        poll(cx, &all, Class::Dead);
+        pass(cx, 121);
+
+        let missing = uuid::Uuid::new_v4().to_string();
+        for (parent, prefix, status) in [(Some(missing.as_str()), None, 3), (None, Some(""), 1)] {
+            let outcome = fake
+                .close_stale_with(cx, parent, prefix, false, fake.env())
+                .await;
+            assert_eq!(outcome.status, status, "{outcome:?}");
+        }
+        assert_eq!(stored_ids(cx).len(), 5);
+
+        let outcome = fake
+            .close_stale_with(cx, Some(&parent), Some("gld-"), true, fake.env())
+            .await;
+        assert_eq!(
+            ids_in(&outcome.stdout.unwrap(), "would_close"),
+            std::slice::from_ref(&child)
+        );
+        let outcome = fake
+            .close_stale_with(cx, Some(&parent), None, false, fake.env())
+            .await;
+        assert_eq!(
+            ids_in(&outcome.stdout.unwrap(), "closed"),
+            sorted(&[&child, &grandchild])
+        );
+        let outcome = fake
+            .close_stale_with(cx, None, Some("gld-"), false, fake.env())
+            .await;
+        let reply = outcome.stdout.unwrap();
+        assert_eq!(ids_in(&reply, "closed"), sorted(&[&parent, &outside]));
+        assert_eq!(reply["skipped"], json!([]));
+        assert_eq!(stored_ids(cx), [unrelated]);
     }
 }

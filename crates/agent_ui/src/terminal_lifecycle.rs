@@ -11,6 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use gpui::{App, Entity};
 
@@ -150,6 +151,9 @@ pub fn classify(agents_json: Option<&str>, jobs_dir: Option<&Path>, target: &str
 #[derive(Default)]
 pub struct Tracker {
     pending: BTreeMap<String, (Class, u8)>,
+    /// Since when each thread has continuously carried a stale/stopped mark
+    /// (in memory only: a restart starts over, which only delays a close).
+    marked_since: BTreeMap<String, Instant>,
 }
 
 impl Tracker {
@@ -182,6 +186,25 @@ impl Tracker {
     /// Forget threads that are no longer polled.
     pub fn retain(&mut self, keep: impl Fn(&str) -> bool) {
         self.pending.retain(|thread, _| keep(thread));
+        self.marked_since.retain(|thread, _| keep(thread));
+    }
+
+    /// Records what `thread` shows after one poll. A gone class starts or
+    /// continues the clock of a mark, a live one (or no mark) resets it, and
+    /// `Unknown` leaves it as it was.
+    fn track_mark(&mut self, thread: &str, class: Class, shown: Marker, now: Instant) {
+        if shown == Marker::Live || class == Class::Live {
+            self.marked_since.remove(thread);
+        } else if class != Class::Unknown {
+            self.marked_since.entry(thread.to_string()).or_insert(now);
+        }
+    }
+
+    /// How long `thread` has continuously been marked stale or stopped.
+    pub fn marked_for(&self, thread: &str, now: Instant) -> Option<Duration> {
+        self.marked_since
+            .get(thread)
+            .map(|since| now.saturating_duration_since(*since))
     }
 }
 
@@ -198,6 +221,10 @@ pub fn apply(
     // Returns the threads that went from stale (not stopped) to live now.
     let settings = crate::lifecycle_config::settings(cx);
     if !settings.enabled {
+        // Nothing is being checked, so no mark counts as continuously held.
+        tracker.update(cx, |attention, _| {
+            attention.lifecycle_mut().retain(|_| false)
+        });
         return Vec::new();
     }
     let Some(restore) = TerminalRestoreStore::try_global(cx) else {
@@ -208,17 +235,16 @@ pub fn apply(
         .map(|thread| (thread.clone(), restore.read(cx).state(thread)))
         .collect();
     let mut changes = Vec::new();
+    let now = cx.background_executor().now();
     tracker.update(cx, |attention, _| {
         let tracker = attention.lifecycle_mut();
         tracker.retain(|thread| classes.contains_key(thread));
         for (thread, class) in classes {
             let state = states[thread].clone();
-            if let Some(marker) = tracker.observe(
-                thread,
-                *class,
-                Marker::of(&state),
-                settings.stale_debounce_polls,
-            ) {
+            let current = Marker::of(&state);
+            let change = tracker.observe(thread, *class, current, settings.stale_debounce_polls);
+            tracker.track_mark(thread, *class, change.unwrap_or(current), now);
+            if let Some(marker) = change {
                 changes.push((thread.clone(), state, marker));
             }
         }

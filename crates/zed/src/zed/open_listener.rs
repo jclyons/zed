@@ -841,6 +841,20 @@ pub async fn handle_cli_request(
             )
             .await
         }
+        CliRequest::CloseStaleAgentThreads {
+            parent,
+            title_prefix,
+            dry_run,
+        } => {
+            crate::zed::cli_agent::handle_close_stale_agent_threads(
+                parent,
+                title_prefix,
+                dry_run,
+                responses.as_ref(),
+                cx,
+            )
+            .await
+        }
         CliRequest::SetAgentBadges { id, badges } => {
             crate::zed::cli_agent::handle_set_agent_badges(id, badges, responses.as_ref(), cx)
                 .await;
