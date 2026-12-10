@@ -751,6 +751,10 @@ pub(crate) async fn poll_threads(
             this.apply_orphans(&orphans, grace_polls, cx);
         });
         let revived = crate::terminal_lifecycle::apply(this, &classes, cx);
+        // After `apply`, so that marking itself is unaffected.
+        if !crate::terminal_lifecycle::is_usable_agents_list(json.as_deref()) {
+            this.update(cx, |this, _| this.lifecycle_mut().restart_mark_ages());
+        }
         crate::terminal_reattach::apply(
             &crate::terminal_reattach::Poll {
                 classes: &classes,
@@ -1558,6 +1562,76 @@ mod tests {
             cx,
         )
         .await
+    }
+
+    /// `--agent-close-stale` closes on the age of a mark: an empty, failed or
+    /// garbled agents list restarts it (the mark stays), so a partial list
+    /// after a daemon restart starts from zero. Temp HOME, temp jobs dir,
+    /// fake `claude agents --json`.
+    #[gpui::test]
+    async fn mark_age_only_accumulates_while_the_agents_list_is_usable(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        const OTHERS: &str = r#"[{"id":"aaaa1111","state":"working"}]"#;
+        let _home = install_config(cx, r#"{"version":1}"#);
+        let db = db::kvp::KeyValueStore::open_test_db("w4b_mark_age").await;
+        let (restore, store) = cx.update(|cx| {
+            (
+                TerminalRestoreStore::init_with_db(db, cx),
+                TerminalAttention::init(cx),
+            )
+        });
+        let jobs = tempfile::tempdir().unwrap();
+        write_job(jobs.path(), "dead0001", r#"{"state":"done"}"#);
+
+        async fn poll(
+            store: &Entity<TerminalAttention>,
+            jobs: &std::path::Path,
+            agents: Option<&'static str>,
+            cx: &mut gpui::TestAppContext,
+        ) -> Option<std::time::Duration> {
+            let threads = AttachThreads {
+                local: [("t1".to_string(), "dead0001".to_string())].into(),
+                ..Default::default()
+            };
+            poll_threads(
+                store,
+                threads,
+                Vec::new(),
+                Some(jobs.to_path_buf()),
+                move || agents.map(str::to_string),
+                &mut cx.to_async(),
+            )
+            .await;
+            cx.run_until_parked();
+            let now = cx.executor().now();
+            store.read_with(cx, |store, _| store.lifecycle().marked_for("t1", now))
+        }
+        let wait = |cx: &mut gpui::TestAppContext, seconds| {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(seconds));
+        };
+        let jobs = jobs.path();
+        let limit = std::time::Duration::from_secs(120);
+
+        // Steady usable lists: the age accumulates once the mark is shown.
+        for _ in 0..2 {
+            poll(&store, jobs, Some(OTHERS), cx).await;
+        }
+        wait(cx, 100);
+        assert!(poll(&store, jobs, Some(OTHERS), cx).await >= Some(limit * 5 / 6));
+
+        for outage in [Some("[]"), None, Some("{}")] {
+            assert_eq!(poll(&store, jobs, outage, cx).await, None, "{outage:?}");
+            assert!(restore.read_with(cx, |store, _| store.state("t1").stale));
+            wait(cx, 300);
+            assert_eq!(poll(&store, jobs, outage, cx).await, None, "{outage:?}");
+
+            // Back with a partial list: nothing of the outage counts.
+            assert!(poll(&store, jobs, Some(OTHERS), cx).await < Some(limit / 2));
+            wait(cx, 121);
+            assert!(poll(&store, jobs, Some(OTHERS), cx).await >= Some(limit));
+        }
     }
 
     const DEAD_JOB: &str = r#"{"state":"stopped","name":"mgr","sessionId":"S1","template":"bg","respawnFlags":["--model","opus"]}"#;
