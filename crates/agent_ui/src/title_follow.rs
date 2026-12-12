@@ -51,11 +51,7 @@ impl Follower {
 
 /// Applies the rename to the persisted thread and to its live panel. Called
 /// from the poll with the names read this poll (thread id -> session name).
-pub fn apply(
-    follower: &mut Follower,
-    names: &BTreeMap<String, String>,
-    cx: &mut App,
-) {
+pub fn apply(follower: &mut Follower, names: &BTreeMap<String, String>, cx: &mut App) {
     follower.retain(|thread| names.contains_key(thread));
     let Some(store) = TerminalThreadMetadataStore::try_global(cx) else {
         return;
@@ -69,7 +65,10 @@ pub fn apply(
         else {
             continue;
         };
-        let custom = metadata.custom_title.as_ref().map(|title| title.to_string());
+        let custom = metadata
+            .custom_title
+            .as_ref()
+            .map(|title| title.to_string());
         let Some(title) = follower.decide(thread, name, custom.as_deref()) else {
             continue;
         };
@@ -127,9 +126,15 @@ mod tests {
     fn rename_of_an_uncustomised_thread_is_followed() {
         let mut f = Follower::default();
         f.decide("t", "mgr", Some("mgr"));
-        assert_eq!(f.decide("t", "mgr-core", Some("mgr")), Some("mgr-core".into()));
+        assert_eq!(
+            f.decide("t", "mgr-core", Some("mgr")),
+            Some("mgr-core".into())
+        );
         // The store now holds the new name; a further rename follows again.
-        assert_eq!(f.decide("t", "mgr-2", Some("mgr-core")), Some("mgr-2".into()));
+        assert_eq!(
+            f.decide("t", "mgr-2", Some("mgr-core")),
+            Some("mgr-2".into())
+        );
         // Custom title dropped because it matched the terminal title.
         assert_eq!(f.decide("t", "mgr-3", None), Some("mgr-3".into()));
         assert_eq!(f.decide("t", "mgr-4", Some(" ")), Some("mgr-4".into()));

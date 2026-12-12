@@ -34,12 +34,12 @@ pub mod terminal_reattach;
 pub mod terminal_restore;
 pub mod terminal_restore_store;
 pub mod terminal_thread_metadata_store;
-pub mod title_follow;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 mod thread_import;
 pub mod thread_metadata_store;
 pub mod thread_worktree_archive;
+pub mod title_follow;
 
 pub mod threads_archive_view;
 mod ui;

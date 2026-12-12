@@ -1901,7 +1901,10 @@ mod tests {
 
     #[gpui::test]
     async fn follow_false_keeps_the_old_behaviour(cx: &mut gpui::TestAppContext) {
-        let _home = install_config(cx, r#"{"version":1,"titles":{"follow_session_name":false}}"#);
+        let _home = install_config(
+            cx,
+            r#"{"version":1,"titles":{"follow_session_name":false}}"#,
+        );
         let store = cx.update(|cx| TerminalAttention::init(cx));
         let jobs = tempfile::tempdir().unwrap();
         let mut async_cx = cx.to_async();
