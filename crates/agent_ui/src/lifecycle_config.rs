@@ -92,6 +92,7 @@ pub fn defaults() -> Value {
             "sync_config": true
         },
         "badges": { "heal": true, "grace_polls": 3 },
+        "titles": { "follow_session_name": true },
         "stop": { "timeout_s": 10, "verify_s": 5 },
         "close_stale": { "min_stale_s": 120, "boot_grace_s": 600, "skip_keep_list": true },
         "stale_marker": "source-sets",
@@ -511,6 +512,9 @@ pub struct Settings {
     pub badges_heal: bool,
     /// `badges.grace_polls`: polls the last badges stay with no successor.
     pub badges_grace_polls: u32,
+    /// `titles.follow_session_name`: an attach thread's uncustomised title
+    /// follows a rename of its session.
+    pub titles_follow_session_name: bool,
     /// `stop.timeout_s`: how long `claude stop` may take (`--agent-stop`).
     pub stop_timeout: Duration,
     /// `stop.verify_s`: how long to wait for the stopped row to disappear.
@@ -575,6 +579,9 @@ impl Settings {
             reattach_max_tries: number("thread", "reattach_max_tries").min(100) as u32,
             badges_heal: effective["badges"]["heal"].as_bool().unwrap_or(true),
             badges_grace_polls: number("badges", "grace_polls").min(1000) as u32,
+            titles_follow_session_name: effective["titles"]["follow_session_name"]
+                .as_bool()
+                .unwrap_or(true),
             stop_timeout: Duration::from_secs(number("stop", "timeout_s")),
             stop_verify: Duration::from_secs(number("stop", "verify_s")),
             close_stale_min_stale: Duration::from_secs(number("close_stale", "min_stale_s")),
@@ -821,6 +828,7 @@ mod tests {
     fn default_settings_keep_todays_l1_behaviour() {
         let settings = Settings::default();
         assert!(settings.enabled && !settings.dry_run);
+        assert!(settings.titles_follow_session_name);
         assert_eq!(settings.poll, crate::terminal_attention::POLL_INTERVAL);
         assert_eq!(
             settings.stale_debounce_polls,
