@@ -51,8 +51,16 @@ impl Follower {
 
 /// Applies the rename to the persisted thread and to its live panel. Called
 /// from the poll with the names read this poll (thread id -> session name).
-pub fn apply(follower: &mut Follower, names: &BTreeMap<String, String>, cx: &mut App) {
-    follower.retain(|thread| names.contains_key(thread));
+/// `live`: every attach thread that still exists. A thread keeps its last seen
+/// name through polls that read no name (failed fetch, missing or torn
+/// `state.json`), so a rename during such a gap is still followed.
+pub fn apply(
+    follower: &mut Follower,
+    names: &BTreeMap<String, String>,
+    live: impl Fn(&str) -> bool,
+    cx: &mut App,
+) {
+    follower.retain(live);
     let Some(store) = TerminalThreadMetadataStore::try_global(cx) else {
         return;
     };
@@ -148,6 +156,18 @@ mod tests {
         // Still tracked: the name moved on, so the next rename compares
         // against "mgr-core", and the custom title still differs.
         assert_eq!(f.decide("t", "mgr-x", Some("my own title")), None);
+    }
+
+    #[test]
+    fn a_gap_in_reads_does_not_forget_the_last_name() {
+        let mut f = Follower::default();
+        f.decide("t", "mgr", Some("mgr"));
+        // Polls with no name read: pruning is by the live set only.
+        f.retain(|_| true);
+        assert_eq!(
+            f.decide("t", "mgr-core", Some("mgr")),
+            Some("mgr-core".into())
+        );
     }
 
     #[test]

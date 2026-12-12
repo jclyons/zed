@@ -763,7 +763,7 @@ pub(crate) async fn poll_threads(
         });
         if follow_titles {
             let mut titles = this.update(cx, |this, _| std::mem::take(this.titles_mut()));
-            crate::title_follow::apply(&mut titles, &names, cx);
+            crate::title_follow::apply(&mut titles, &names, |t| targets.contains_key(t), cx);
             this.update(cx, |this, _| *this.titles_mut() = titles);
         }
         let revived = crate::terminal_lifecycle::apply(this, &classes, cx);
@@ -1881,6 +1881,26 @@ mod tests {
         poll_name(&store, &thread, jobs.path(), &mut async_cx).await;
         assert_eq!(custom_title_of(id, cx).as_deref(), Some("mgr-core"));
         std::fs::remove_dir_all(jobs.path().join("mgr00001")).unwrap();
+        poll_name(&store, &thread, jobs.path(), &mut async_cx).await;
+        assert_eq!(custom_title_of(id, cx).as_deref(), Some("mgr-core"));
+    }
+
+    /// A poll that reads no name (missing, then torn state.json) must not make
+    /// the next read look like first sight.
+    #[gpui::test]
+    async fn rename_across_unreadable_polls_is_still_followed(cx: &mut gpui::TestAppContext) {
+        let _home = install_config(cx, r#"{"version":1}"#);
+        let store = cx.update(|cx| TerminalAttention::init(cx));
+        let jobs = tempfile::tempdir().unwrap();
+        let mut async_cx = cx.to_async();
+        let (thread, id) = titled_thread("claude", Some("mgr"), cx);
+        write_job(jobs.path(), "mgr00001", &name_job("mgr"));
+        poll_name(&store, &thread, jobs.path(), &mut async_cx).await;
+        std::fs::remove_dir_all(jobs.path().join("mgr00001")).unwrap();
+        poll_name(&store, &thread, jobs.path(), &mut async_cx).await;
+        write_job(jobs.path(), "mgr00001", "{torn");
+        poll_name(&store, &thread, jobs.path(), &mut async_cx).await;
+        write_job(jobs.path(), "mgr00001", &name_job("mgr-core"));
         poll_name(&store, &thread, jobs.path(), &mut async_cx).await;
         assert_eq!(custom_title_of(id, cx).as_deref(), Some("mgr-core"));
     }
