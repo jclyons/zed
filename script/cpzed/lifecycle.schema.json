@@ -256,6 +256,15 @@
         }
       }
     },
+    "titles": {
+      "type": "object",
+      "properties": {
+        "follow_session_name": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
     "badges": {
       "type": "object",
       "properties": {

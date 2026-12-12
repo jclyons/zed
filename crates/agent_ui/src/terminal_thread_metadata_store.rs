@@ -102,6 +102,11 @@ pub(crate) fn terminal_title_without_prefix(title: &str) -> &str {
         .unwrap_or(title)
 }
 
+/// A custom title equal to the live terminal title (minus its status prefix)
+/// is stored as `None`: it overrides nothing. So `--agent-rename <id> X` while
+/// the terminal title already reads `✳ X` leaves `custom_title` unset and the
+/// reply's `title` (which reports only the custom title) is null, although the
+/// sidebar shows `✳ X` (documented cause of the "title":null oddity).
 pub(crate) fn normalize_terminal_custom_title(
     terminal_title: &str,
     edited_title: SharedString,
@@ -855,6 +860,21 @@ mod tests {
         store.update(cx, |store, cx| store.reload(cx));
         cx.run_until_parked();
         assert!(store.read_with(cx, |store, _| store.list_json_if_loaded().is_some()));
+    }
+
+    /// The `--agent-rename` oddity: renaming to the name the terminal title
+    /// already shows stores no custom title, and the title still displays it.
+    #[test]
+    fn rename_to_the_live_title_stores_no_custom_title() {
+        assert_eq!(
+            normalize_terminal_custom_title("✳ glider-manager-core", "glider-manager-core".into()),
+            None
+        );
+        assert_eq!(
+            normalize_terminal_custom_title("✳ glider-manager-core", "glider-manager".into())
+                .as_deref(),
+            Some("glider-manager")
+        );
     }
 
     #[gpui::test]

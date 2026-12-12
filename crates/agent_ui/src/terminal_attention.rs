@@ -192,11 +192,17 @@ pub struct TerminalAttention {
     heal_hold: BTreeSet<String>,
     /// Debounce state of the live stale marking (`terminal_lifecycle`).
     lifecycle: crate::terminal_lifecycle::Tracker,
+    /// Session names last seen per thread (`titles.follow_session_name`).
+    titles: crate::title_follow::Follower,
 }
 
 impl TerminalAttention {
     pub fn lifecycle(&self) -> &crate::terminal_lifecycle::Tracker {
         &self.lifecycle
+    }
+
+    pub fn titles_mut(&mut self) -> &mut crate::title_follow::Follower {
+        &mut self.titles
     }
 
     pub fn lifecycle_mut(&mut self) -> &mut crate::terminal_lifecycle::Tracker {
@@ -638,7 +644,8 @@ pub(crate) async fn poll_threads(
     let local_targets = targets.clone();
     let lifecycle_dir = jobs_dir.clone();
     let reattach_targets = targets.clone();
-    let (json, running, foreground, jobs, derived, orphans, healed, classes, facts) = cx
+    let follow_titles = lifecycle.titles_follow_session_name;
+    let (json, running, foreground, jobs, derived, orphans, healed, classes, facts, names) = cx
         .background_executor()
         .spawn(async move {
             let json = if need_fetch {
@@ -662,6 +669,7 @@ pub(crate) async fn poll_threads(
             let mut derived = BTreeMap::new();
             let mut orphans = BTreeSet::new();
             let mut healed = BTreeSet::new();
+            let mut names: BTreeMap<String, String> = BTreeMap::new();
             let jobs = jobs_dir.map(|dir| {
                 let mut jobs = BTreeMap::new();
                 for (thread, target) in &local_targets {
@@ -670,6 +678,9 @@ pub(crate) async fn poll_threads(
                         .and_then(|json| find_session_id(json, target));
                     let job = id.as_deref().and_then(|id| JobState::read(&dir, id));
                     if let Some(job) = job.as_ref() {
+                        if let Some(name) = job.name.as_deref().filter(|n| !n.trim().is_empty()) {
+                            names.insert(thread.clone(), name.to_string());
+                        }
                         if let Some(state) = job_session_state(job) {
                             jobs.insert(thread.clone(), state);
                         }
@@ -732,7 +743,7 @@ pub(crate) async fn poll_threads(
                 &mut classes,
             );
             (
-                json, running, foreground, jobs, derived, orphans, healed, classes, facts,
+                json, running, foreground, jobs, derived, orphans, healed, classes, facts, names,
             )
         })
         .await;
@@ -750,6 +761,11 @@ pub(crate) async fn poll_threads(
             this.apply_derived(derived, cx);
             this.apply_orphans(&orphans, grace_polls, cx);
         });
+        if follow_titles {
+            let mut titles = this.update(cx, |this, _| std::mem::take(this.titles_mut()));
+            crate::title_follow::apply(&mut titles, &names, |t| targets.contains_key(t), cx);
+            this.update(cx, |this, _| *this.titles_mut() = titles);
+        }
         let revived = crate::terminal_lifecycle::apply(this, &classes, cx);
         // After `apply`, so that marking itself is unaffected.
         if !crate::terminal_lifecycle::is_usable_agents_list(json.as_deref()) {
@@ -1773,5 +1789,150 @@ mod tests {
             poll_heal(&store, jobs.path(), LIVE, &mut async_cx).await;
             assert_eq!(badges_now(&store, cx), badges_of(&["opus", "bg"]));
         }
+    }
+
+    // ---- titles.follow_session_name. Temp HOME, temp jobs dir, in-memory store.
+
+    fn titled_thread(
+        title: &str,
+        custom: Option<&str>,
+        cx: &mut gpui::TestAppContext,
+    ) -> (String, crate::agent_panel::TerminalId) {
+        use crate::terminal_thread_metadata_store::{
+            TerminalThreadMetadata, TerminalThreadMetadataStore,
+        };
+        cx.update(|cx| TerminalThreadMetadataStore::init_global(cx));
+        cx.run_until_parked();
+        let metadata = TerminalThreadMetadata {
+            terminal_id: crate::agent_panel::TerminalId::new(),
+            title: title.to_string().into(),
+            custom_title: custom.map(|c| c.to_string().into()),
+            created_at: chrono::Utc::now(),
+            worktree_paths: Default::default(),
+            remote_connection: None,
+            working_directory: None,
+        };
+        let id = metadata.terminal_id;
+        cx.update(|cx| {
+            TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| store.save(metadata, cx))
+        });
+        (id.to_key_string(), id)
+    }
+
+    fn custom_title_of(
+        id: crate::agent_panel::TerminalId,
+        cx: &mut gpui::TestAppContext,
+    ) -> Option<String> {
+        cx.update(|cx| {
+            crate::terminal_thread_metadata_store::TerminalThreadMetadataStore::global(cx)
+                .read(cx)
+                .entry(id)
+                .and_then(|m| m.custom_title.as_ref().map(|t| t.to_string()))
+        })
+    }
+
+    async fn poll_name(
+        store: &Entity<TerminalAttention>,
+        thread: &str,
+        jobs: &std::path::Path,
+        cx: &mut gpui::AsyncApp,
+    ) {
+        const LIVE: &str = r#"[{"id":"mgr00001","sessionId":"S1","name":"x","state":"working"}]"#;
+        let threads = AttachThreads {
+            local: [(thread.to_string(), "mgr00001".to_string())].into(),
+            remote: BTreeSet::new(),
+            typed: [(thread.to_string(), "mgr00001".to_string())].into(),
+        };
+        let probe: ForegroundProbe = Some(Box::new(|| {
+            Some(vec!["claude".into(), "attach".into(), "mgr00001".into()])
+        }));
+        poll_threads(
+            store,
+            threads,
+            vec![(thread.to_string(), probe)],
+            Some(jobs.to_path_buf()),
+            move || Some(LIVE.to_string()),
+            cx,
+        )
+        .await
+    }
+
+    fn name_job(name: &str) -> String {
+        format!(r#"{{"state":"working","name":"{name}","sessionId":"S1"}}"#)
+    }
+
+    #[gpui::test]
+    async fn session_rename_moves_an_uncustomised_thread_title(cx: &mut gpui::TestAppContext) {
+        let _home = install_config(cx, r#"{"version":1,"titles":{"follow_session_name":true}}"#);
+        let store = cx.update(|cx| TerminalAttention::init(cx));
+        let jobs = tempfile::tempdir().unwrap();
+        let mut async_cx = cx.to_async();
+        let (thread, id) = titled_thread("claude", Some("mgr"), cx);
+        write_job(jobs.path(), "mgr00001", &name_job("mgr"));
+        // First poll only records the name.
+        poll_name(&store, &thread, jobs.path(), &mut async_cx).await;
+        assert_eq!(custom_title_of(id, cx).as_deref(), Some("mgr"));
+        // Rename: followed within one poll.
+        write_job(jobs.path(), "mgr00001", &name_job("mgr-core"));
+        poll_name(&store, &thread, jobs.path(), &mut async_cx).await;
+        assert_eq!(custom_title_of(id, cx).as_deref(), Some("mgr-core"));
+        // Garbled and missing state.json: no change.
+        write_job(jobs.path(), "mgr00001", "{garbage");
+        poll_name(&store, &thread, jobs.path(), &mut async_cx).await;
+        assert_eq!(custom_title_of(id, cx).as_deref(), Some("mgr-core"));
+        std::fs::remove_dir_all(jobs.path().join("mgr00001")).unwrap();
+        poll_name(&store, &thread, jobs.path(), &mut async_cx).await;
+        assert_eq!(custom_title_of(id, cx).as_deref(), Some("mgr-core"));
+    }
+
+    /// A poll that reads no name (missing, then torn state.json) must not make
+    /// the next read look like first sight.
+    #[gpui::test]
+    async fn rename_across_unreadable_polls_is_still_followed(cx: &mut gpui::TestAppContext) {
+        let _home = install_config(cx, r#"{"version":1}"#);
+        let store = cx.update(|cx| TerminalAttention::init(cx));
+        let jobs = tempfile::tempdir().unwrap();
+        let mut async_cx = cx.to_async();
+        let (thread, id) = titled_thread("claude", Some("mgr"), cx);
+        write_job(jobs.path(), "mgr00001", &name_job("mgr"));
+        poll_name(&store, &thread, jobs.path(), &mut async_cx).await;
+        std::fs::remove_dir_all(jobs.path().join("mgr00001")).unwrap();
+        poll_name(&store, &thread, jobs.path(), &mut async_cx).await;
+        write_job(jobs.path(), "mgr00001", "{torn");
+        poll_name(&store, &thread, jobs.path(), &mut async_cx).await;
+        write_job(jobs.path(), "mgr00001", &name_job("mgr-core"));
+        poll_name(&store, &thread, jobs.path(), &mut async_cx).await;
+        assert_eq!(custom_title_of(id, cx).as_deref(), Some("mgr-core"));
+    }
+
+    #[gpui::test]
+    async fn a_user_customised_thread_title_stays(cx: &mut gpui::TestAppContext) {
+        let _home = install_config(cx, r#"{"version":1}"#);
+        let store = cx.update(|cx| TerminalAttention::init(cx));
+        let jobs = tempfile::tempdir().unwrap();
+        let mut async_cx = cx.to_async();
+        let (thread, id) = titled_thread("claude", Some("my own title"), cx);
+        write_job(jobs.path(), "mgr00001", &name_job("mgr"));
+        poll_name(&store, &thread, jobs.path(), &mut async_cx).await;
+        write_job(jobs.path(), "mgr00001", &name_job("mgr-core"));
+        poll_name(&store, &thread, jobs.path(), &mut async_cx).await;
+        assert_eq!(custom_title_of(id, cx).as_deref(), Some("my own title"));
+    }
+
+    #[gpui::test]
+    async fn follow_false_keeps_the_old_behaviour(cx: &mut gpui::TestAppContext) {
+        let _home = install_config(
+            cx,
+            r#"{"version":1,"titles":{"follow_session_name":false}}"#,
+        );
+        let store = cx.update(|cx| TerminalAttention::init(cx));
+        let jobs = tempfile::tempdir().unwrap();
+        let mut async_cx = cx.to_async();
+        let (thread, id) = titled_thread("claude", Some("mgr"), cx);
+        write_job(jobs.path(), "mgr00001", &name_job("mgr"));
+        poll_name(&store, &thread, jobs.path(), &mut async_cx).await;
+        write_job(jobs.path(), "mgr00001", &name_job("mgr-core"));
+        poll_name(&store, &thread, jobs.path(), &mut async_cx).await;
+        assert_eq!(custom_title_of(id, cx).as_deref(), Some("mgr"));
     }
 }
