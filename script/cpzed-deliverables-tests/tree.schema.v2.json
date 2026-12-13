@@ -53,6 +53,15 @@
             "type": "string"
           }
         },
+        "resolved": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
         "all": {
           "type": "boolean"
         }
