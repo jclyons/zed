@@ -3,7 +3,7 @@
 //! hidden, so polling is gated on the set of panels that are actually visible,
 //! and the one-at-a-time rule applies to the whole app, not to each panel.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -33,19 +33,60 @@ pub enum Data {
     Failed(String),
 }
 
+/// What a panel shows: the whole project tree, or the sessions of one thread
+/// (its own and its descendants').
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Scope {
+    Global,
+    Thread(Vec<String>),
+}
+
+impl Scope {
+    fn sessions(&self) -> &[String] {
+        match self {
+            Self::Global => &[],
+            Self::Thread(ids) => ids,
+        }
+    }
+
+    /// A thread with no collector sessions has nothing to fetch.
+    fn is_empty_thread(&self) -> bool {
+        matches!(self, Self::Thread(ids) if ids.is_empty())
+    }
+}
+
+/// One scope's tree and its own refresh state.
+pub struct ScopeData {
+    pub data: Data,
+    /// The last refresh of THIS scope failed but an older tree is still shown.
+    pub refresh_failed: Option<String>,
+}
+
+impl Default for ScopeData {
+    fn default() -> Self {
+        Self {
+            data: Data::Loading,
+            refresh_failed: None,
+        }
+    }
+}
+
+static LOADING: ScopeData = ScopeData {
+    data: Data::Loading,
+    refresh_failed: None,
+};
+
 pub struct DeliverablesStore {
     provider: Provider,
     clock: Clock,
-    gate: RefreshGate,
-    pub data: Data,
-    /// The tree of the current thread scope (see `set_scope`).
-    pub thread_data: Data,
-    /// `Some(ids)` while a panel shows a thread view: the run fetches that scope.
-    scope: Option<Vec<String>>,
-    /// The last refresh failed but an older tree is still shown.
-    pub refresh_failed: Option<String>,
+    gate: RefreshGate<Scope>,
+    /// Data per scope, so two panels on two threads (or a thread and the global
+    /// view) never render each other's tree.
+    scopes: HashMap<Scope, ScopeData>,
     /// Panels that are visible right now.
     visible: HashSet<EntityId>,
+    /// The scope each registered panel shows (a panel not listed shows `Global`).
+    panel_scope: HashMap<EntityId, Scope>,
     /// A visible panel has drawn since the last run started. Panels in background
     /// workspaces stay `set_active` but never draw, so they cannot keep the poll going.
     rendered: bool,
@@ -83,11 +124,9 @@ impl DeliverablesStore {
             provider,
             clock,
             gate: RefreshGate::default(),
-            data: Data::Loading,
-            thread_data: Data::Loading,
-            scope: None,
-            refresh_failed: None,
+            scopes: HashMap::new(),
             visible: HashSet::new(),
+            panel_scope: HashMap::new(),
             rendered: false,
             run: None,
             ticker: None,
@@ -100,34 +139,73 @@ impl DeliverablesStore {
         self.gate.is_running()
     }
 
-    pub fn scope(&self) -> Option<&[String]> {
-        self.scope.as_deref()
+    fn scope_of(&self, panel: EntityId) -> Scope {
+        self.panel_scope
+            .get(&panel)
+            .cloned()
+            .unwrap_or(Scope::Global)
     }
 
-    /// A panel switched view. `Some(ids)` is a thread view over those sessions (an
-    /// empty list needs no subprocess: it is an empty tree); `None` is the global
-    /// Workstreams view. A new scope fetches once, ahead of the floor, but only
-    /// while a panel is visible and still one run at a time app-wide.
-    pub fn set_scope(&mut self, scope: Option<Vec<String>>, cx: &mut Context<Self>) {
-        if self.scope == scope {
-            return;
+    pub fn scope_data(&self, scope: &Scope) -> &ScopeData {
+        self.scopes.get(scope).unwrap_or(&LOADING)
+    }
+
+    /// A panel switched view (`Global` or one thread's sessions). Each scope keeps its
+    /// own data; a scope never fetched is fetched once (ahead of the tick, behind its
+    /// own floor), only while a panel is visible and still one run at a time app-wide.
+    pub fn set_panel_scope(&mut self, panel: EntityId, scope: Scope, cx: &mut Context<Self>) {
+        self.panel_scope.insert(panel, scope.clone());
+        self.scopes.entry(scope.clone()).or_default();
+        if scope.is_empty_thread() {
+            self.scopes.insert(
+                scope.clone(),
+                ScopeData {
+                    data: Data::Ready(Tree::empty()),
+                    refresh_failed: None,
+                },
+            );
         }
-        self.scope = scope;
-        match &self.scope {
-            Some(ids) if ids.is_empty() => {
-                self.thread_data = Data::Ready(Tree::empty());
-            }
-            Some(_) => {
-                self.thread_data = Data::Loading;
-                self.start_run(Trigger::Scope, cx);
-            }
-            None => {
-                if matches!(self.data, Data::Loading) {
-                    self.start_run(Trigger::Scope, cx);
-                }
-            }
+        self.drop_unused_scopes();
+        if self.visible.contains(&panel)
+            && !scope.is_empty_thread()
+            && matches!(self.scope_data(&scope).data, Data::Loading)
+        {
+            self.start_run(Trigger::Shown, Some(scope), cx);
         }
         cx.notify();
+    }
+
+    /// A panel was closed: forget its scope.
+    pub fn forget_panel(&mut self, panel: EntityId, cx: &mut Context<Self>) {
+        self.set_panel_visible(panel, false, cx);
+        self.panel_scope.remove(&panel);
+        self.drop_unused_scopes();
+    }
+
+    fn drop_unused_scopes(&mut self) {
+        let used: HashSet<Scope> = self.panel_scope.values().cloned().collect();
+        let gate = &mut self.gate;
+        self.scopes.retain(|scope, _| {
+            let keep = *scope == Scope::Global || used.contains(scope);
+            if !keep {
+                gate.forget(scope);
+            }
+            keep
+        });
+    }
+
+    /// Every scope a visible panel shows now (each once; empty threads need no fetch).
+    fn wanted(&self) -> Vec<Scope> {
+        let mut out: Vec<Scope> = Vec::new();
+        let mut panels: Vec<_> = self.visible.iter().copied().collect();
+        panels.sort();
+        for panel in panels {
+            let scope = self.scope_of(panel);
+            if !scope.is_empty_thread() && !out.contains(&scope) {
+                out.push(scope);
+            }
+        }
+        out
     }
 
     /// A panel became visible or hidden. The store polls only while at least one
@@ -141,14 +219,20 @@ impl DeliverablesStore {
         }
         let now_visible = !self.visible.is_empty();
         self.gate.set_visible(now_visible);
+        if visible {
+            let scope = self.scope_of(panel);
+            self.scopes.entry(scope.clone()).or_default();
+            if !scope.is_empty_thread() {
+                self.start_run(Trigger::Shown, Some(scope), cx);
+            }
+        }
         match (was_visible, now_visible) {
             (false, true) => {
-                self.start_run(Trigger::Shown, cx);
                 self.ticker = Some(cx.spawn(async move |this, cx| {
                     loop {
                         cx.background_executor().timer(AUTO_REFRESH).await;
                         if this
-                            .update(cx, |this, cx| this.start_run(Trigger::Tick, cx))
+                            .update(cx, |this, cx| this.start_run(Trigger::Tick, None, cx))
                             .is_err()
                         {
                             break;
@@ -166,64 +250,88 @@ impl DeliverablesStore {
         self.rendered = true;
     }
 
-    pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.start_run(Trigger::Manual, cx);
+    /// The Refresh button: refreshes the pressing panel's own scope.
+    pub fn refresh(&mut self, scope: Scope, cx: &mut Context<Self>) {
+        if !scope.is_empty_thread() {
+            self.start_run(Trigger::Manual, Some(scope), cx);
+        }
     }
 
-    fn start_run(&mut self, trigger: Trigger, cx: &mut Context<Self>) {
+    /// One run covers `only`, or every scope a visible panel shows, one subprocess at
+    /// a time; each scope keeps its own refresh floor.
+    fn start_run(&mut self, trigger: Trigger, only: Option<Scope>, cx: &mut Context<Self>) {
         // The timer only keeps polling while a panel is really drawn.
         if trigger == Trigger::Tick && !self.rendered {
             return;
         }
-        if !self.gate.try_start(trigger, (self.clock)()) {
+        let now = (self.clock)();
+        let candidates: Vec<Scope> = match only {
+            Some(scope) => vec![scope],
+            None => self.wanted(),
+        }
+        .into_iter()
+        .filter(|scope| self.gate.allows(trigger, scope, now))
+        .collect();
+        if candidates.is_empty() {
             return;
         }
+        self.gate.start(&candidates, now);
         self.rendered = false;
-        // The subprocess and the (up to 1 MB) JSON parse both run on the
-        // background executor; only the result comes back to the foreground.
-        let scope = self.scope.clone().filter(|ids| !ids.is_empty());
-        let future = (self.provider)(scope.as_deref().unwrap_or(&[]));
-        let parsed = cx.background_spawn(async move {
-            match future.await {
-                Ok(text) => Tree::parse(&text).map_err(|error| error.to_string()),
-                Err(error) => Err(error.to_string()),
-            }
-        });
+        let provider = self.provider.clone();
         self.run = Some(cx.spawn(async move |this, cx| {
-            let result = parsed.await;
+            for scope in candidates {
+                // The subprocess and the (up to 1 MB) JSON parse both run on the
+                // background executor; only the result comes back to the foreground.
+                let future = provider(scope.sessions());
+                let parsed = cx
+                    .background_executor()
+                    .spawn(async move {
+                        match future.await {
+                            Ok(text) => Tree::parse(&text).map_err(|error| error.to_string()),
+                            Err(error) => Err(error.to_string()),
+                        }
+                    })
+                    .await;
+                if this
+                    .update(cx, |this, cx| {
+                        this.apply(scope, parsed);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
             this.update(cx, |this, cx| {
                 this.gate.finish();
-                // A result for a scope nobody shows any more is dropped.
-                if this.scope.clone().filter(|ids| !ids.is_empty()) == scope {
-                    let slot = if scope.is_some() {
-                        &mut this.thread_data
-                    } else {
-                        &mut this.data
-                    };
-                    match result {
-                        Ok(tree) => {
-                            *slot = Data::Ready(tree);
-                            this.refresh_failed = None;
-                        }
-                        Err(why) => match slot {
-                            Data::Ready(_) => this.refresh_failed = Some(why),
-                            _ => *slot = Data::Failed(why),
-                        },
+                // A panel switched to a scope while this ran: fetch what is still missing.
+                for scope in this.wanted() {
+                    if matches!(this.scope_data(&scope).data, Data::Loading) {
+                        this.start_run(Trigger::Shown, Some(scope), cx);
+                        break;
                     }
-                }
-                // The scope changed while this ran: fetch what is shown now.
-                let shown_missing = match &this.scope {
-                    Some(ids) if !ids.is_empty() => matches!(this.thread_data, Data::Loading),
-                    Some(_) => false,
-                    None => matches!(this.data, Data::Loading),
-                };
-                if shown_missing {
-                    this.start_run(Trigger::Scope, cx);
                 }
                 cx.notify();
             })
             .ok();
         }));
         cx.notify();
+    }
+
+    fn apply(&mut self, scope: Scope, result: Result<Tree, String>) {
+        // A scope nobody shows any more is dropped, not resurrected.
+        let Some(entry) = self.scopes.get_mut(&scope) else {
+            return;
+        };
+        match result {
+            Ok(tree) => {
+                entry.data = Data::Ready(tree);
+                entry.refresh_failed = None;
+            }
+            Err(why) => match entry.data {
+                Data::Ready(_) => entry.refresh_failed = Some(why),
+                _ => entry.data = Data::Failed(why),
+            },
+        }
     }
 }

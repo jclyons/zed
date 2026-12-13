@@ -11,14 +11,14 @@ use gpui::{
 use theme::ActiveTheme as _;
 use ui::{
     Button, ButtonCommon as _, ButtonStyle, Clickable as _, Color, Icon, IconButton, IconName,
-    IconSize, Label, LabelCommon as _, LabelSize, Tooltip, prelude::*,
+    IconSize, Label, LabelCommon as _, LabelSize, Toggleable as _, Tooltip, prelude::*,
 };
 use workspace::Workspace;
 use workspace::dock::{DockPosition, Panel, PanelEvent};
 
 use crate::model::{NodeState, Progress, StepState};
 use crate::rows::{self, Row, UNFILED_KEY};
-use crate::store::{Data, DeliverablesStore};
+use crate::store::{Data, DeliverablesStore, Scope, ScopeData};
 use crate::style;
 
 actions!(
@@ -28,6 +28,17 @@ actions!(
         ToggleFocus
     ]
 );
+
+/// How long the jump's selection highlight stays.
+const SELECTION_SHOWN: std::time::Duration = std::time::Duration::from_secs(4);
+
+fn tab_underline(active: bool, colors: &theme::ThemeColors) -> gpui::Hsla {
+    if active {
+        colors.text_accent
+    } else {
+        gpui::transparent_black()
+    }
+}
 
 const PANEL_KEY: &str = "DeliverablesPanel";
 
@@ -102,7 +113,7 @@ impl DeliverablesPanel {
             cx.on_release({
                 let store = store.clone();
                 move |_, cx| {
-                    store.update(cx, |store, cx| store.set_panel_visible(id, false, cx));
+                    store.update(cx, |store, cx| store.forget_panel(id, cx));
                 }
             }),
         ];
@@ -130,6 +141,7 @@ impl DeliverablesPanel {
     }
 
     fn toggle(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.selected = None;
         let set = match self.view {
             View::Workstreams => &mut self.expanded,
             View::Thread => &mut self.thread_collapsed,
@@ -148,15 +160,27 @@ impl DeliverablesPanel {
         self.thread_ids = Some(sessions.clone());
         self.thread_collapsed.clear();
         self.selected = None;
-        self.store
-            .update(cx, |store, cx| store.set_scope(Some(sessions), cx));
+        let id = cx.entity_id();
+        self.store.update(cx, |store, cx| {
+            store.set_panel_scope(id, Scope::Thread(sessions), cx)
+        });
         cx.notify();
     }
 
     fn show_workstreams(&mut self, cx: &mut Context<Self>) {
         self.view = View::Workstreams;
-        self.store.update(cx, |store, cx| store.set_scope(None, cx));
+        let id = cx.entity_id();
+        self.store
+            .update(cx, |store, cx| store.set_panel_scope(id, Scope::Global, cx));
         cx.notify();
+    }
+
+    /// What this panel shows; the store keeps one tree per scope.
+    fn scope(&self) -> Scope {
+        match (&self.view, &self.thread_ids) {
+            (View::Thread, Some(ids)) => Scope::Thread(ids.clone()),
+            _ => Scope::Global,
+        }
     }
 
     /// From a thread-view row to the global view, with that row's node open and the row
@@ -166,17 +190,27 @@ impl DeliverablesPanel {
         self.selected = Some(row_key.to_string());
         self.scroll_to_selected = true;
         self.show_workstreams(cx);
+        // The highlight only says where the jump landed: it fades after a moment.
+        let landed = row_key.to_string();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SELECTION_SHOWN).await;
+            this.update(cx, |this, cx| {
+                if this.selected.as_deref() == Some(landed.as_str()) {
+                    this.selected = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
-    fn active_data<'a>(&self, store: &'a DeliverablesStore) -> &'a Data {
-        match self.view {
-            View::Workstreams => &store.data,
-            View::Thread => &store.thread_data,
-        }
+    fn active<'a>(&self, store: &'a DeliverablesStore) -> &'a ScopeData {
+        store.scope_data(&self.scope())
     }
 
     fn rows(&self, cx: &App) -> Vec<Row> {
-        match self.active_data(self.store.read(cx)) {
+        match &self.active(self.store.read(cx)).data {
             Data::Loading => vec![],
             Data::Failed(why) => vec![Row::Error { text: why.clone() }],
             Data::Ready(tree) => match self.view {
@@ -192,8 +226,9 @@ impl DeliverablesPanel {
 
     fn notes(&self, cx: &App) -> rows::HeaderNotes {
         let store = self.store.read(cx);
-        match self.active_data(store) {
-            Data::Ready(tree) => rows::header_notes(tree, store.refresh_failed.is_some()),
+        let active = self.active(store);
+        match &active.data {
+            Data::Ready(tree) => rows::header_notes(tree, active.refresh_failed.is_some()),
             _ => rows::HeaderNotes::default(),
         }
     }
@@ -655,13 +690,14 @@ impl Render for DeliverablesPanel {
         let notes = self.notes(cx);
         let rows = self.rows(cx);
         let store = self.store.read(cx);
-        let loading = matches!(self.active_data(store), Data::Loading);
-        let refresh_failed = store.refresh_failed.clone();
+        let active = self.active(store);
+        let loading = matches!(active.data, Data::Loading);
+        let refresh_failed = active.refresh_failed.clone();
         let running = store.is_running();
         let thread_view = self.view == View::Thread;
         let thread_title = self.thread_title.clone();
         let no_sessions = thread_view
-            && store.scope().is_some_and(|ids| ids.is_empty())
+            && self.thread_ids.as_ref().is_some_and(|ids| ids.is_empty())
             && matches!(rows.as_slice(), [Row::Empty]);
 
         if self.scroll_to_selected {
@@ -698,29 +734,37 @@ impl Render for DeliverablesPanel {
                     .border_b_1()
                     .border_color(colors.border)
                     .child(
-                        Button::new("deliverables-view-workstreams", "Workstreams")
-                            .style(if thread_view {
-                                ButtonStyle::Subtle
-                            } else {
-                                ButtonStyle::Filled
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| this.show_workstreams(cx))),
+                        // The active view has a filled button and an accent underline.
+                        div()
+                            .border_b_2()
+                            .border_color(tab_underline(!thread_view, colors))
+                            .child(
+                                Button::new("deliverables-view-workstreams", "Workstreams")
+                                    .style(ButtonStyle::Subtle)
+                                    .toggle_state(!thread_view)
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.show_workstreams(cx)),
+                                    ),
+                            ),
                     )
                     .when_some(thread_title.clone(), |this, title| {
                         this.child(
-                            Button::new("deliverables-view-thread", "Thread")
-                                .style(if thread_view {
-                                    ButtonStyle::Filled
-                                } else {
-                                    ButtonStyle::Subtle
-                                })
-                                .tooltip(Tooltip::text(title))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(ids) = this.thread_ids.clone() {
-                                        let title = this.thread_title.clone().unwrap_or_default();
-                                        this.show_thread(title, ids, cx);
-                                    }
-                                })),
+                            div()
+                                .border_b_2()
+                                .border_color(tab_underline(thread_view, colors))
+                                .child(
+                                    Button::new("deliverables-view-thread", "Thread")
+                                        .style(ButtonStyle::Subtle)
+                                        .toggle_state(thread_view)
+                                        .tooltip(Tooltip::text(title))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(ids) = this.thread_ids.clone() {
+                                                let title =
+                                                    this.thread_title.clone().unwrap_or_default();
+                                                this.show_thread(title, ids, cx);
+                                            }
+                                        })),
+                                ),
                         )
                     })
                     .child(div().flex_1())
@@ -740,7 +784,8 @@ impl Render for DeliverablesPanel {
                             .disabled(running)
                             .tooltip(Tooltip::text("Refresh"))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.store.update(cx, |store, cx| store.refresh(cx))
+                                let scope = this.scope();
+                                this.store.update(cx, |store, cx| store.refresh(scope, cx))
                             })),
                     ),
             )
@@ -1210,5 +1255,165 @@ mod tests {
         for key in ["deliv", "deliv/d2a", "deliv/d2a/d2a-view"] {
             assert!(expanded.contains(key), "{key} not open: {expanded:?}");
         }
+    }
+
+    /// A fake collector whose tree names the scope it was asked for, so a panel that
+    /// renders another scope's tree is caught. `fail` makes those scopes error.
+    fn setup_scoped(
+        cx: &mut TestAppContext,
+        fail: impl Fn(&[String]) -> bool + Send + Sync + 'static,
+    ) -> (Entity<DeliverablesStore>, Log, FakeClock) {
+        let log: Log = Default::default();
+        let seen = log.clone();
+        let provider: Provider = Arc::new(move |sessions: &[String]| {
+            seen.lock().unwrap().push(sessions.to_vec());
+            let title = if sessions.is_empty() {
+                "GLOBAL".to_string()
+            } else {
+                sessions.join("+")
+            };
+            let reply = if fail(sessions) {
+                Err(RunError::TimedOut)
+            } else {
+                Ok(format!(
+                    r#"{{"version":2,"install_tracking":true,"workstreams":[{{"id":"w","title":"{title}"}}]}}"#
+                ))
+            };
+            Box::pin(async move { reply })
+        });
+        let clock = FakeClock::new();
+        let store = cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            DeliverablesStore::install(provider, clock.0.clone(), cx)
+        });
+        (store, log, clock)
+    }
+
+    fn first_title(panel: &Entity<DeliverablesPanel>, cx: &mut gpui::VisualTestContext) -> String {
+        panel.read_with(cx, |panel, cx| {
+            panel
+                .rows(cx)
+                .iter()
+                .find_map(|row| match row {
+                    Row::Node { title, .. } => Some(title.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default()
+        })
+    }
+
+    #[gpui::test]
+    async fn two_panels_on_two_threads_and_a_global_panel_keep_their_own_data(
+        cx: &mut TestAppContext,
+    ) {
+        let (store, log, clock) = setup_scoped(cx, |_| false);
+        let (one, cx) =
+            cx.add_window_view(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
+        let two =
+            cx.new_window_entity(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
+        let global =
+            cx.new_window_entity(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
+        for panel in [&one, &two, &global] {
+            panel.update_in(cx, |panel, window, cx| panel.set_active(true, window, cx));
+        }
+        one.update(cx, |panel, cx| {
+            panel.show_thread("ONE".into(), ids(&["one"]), cx)
+        });
+        clock.advance(cx, 1);
+        two.update(cx, |panel, cx| {
+            panel.show_thread("TWO".into(), ids(&["two", "2b"]), cx)
+        });
+        clock.advance(cx, 1);
+        // Each panel renders only its own scope's tree.
+        assert_eq!(first_title(&one, cx), "one");
+        assert_eq!(first_title(&two, cx), "two+2b");
+        assert_eq!(first_title(&global, cx), "GLOBAL");
+
+        // The tick refreshes every shown scope once, serially; nothing crosses over.
+        let before = log.lock().unwrap().len();
+        clock.advance(cx, 61);
+        let ran: Vec<_> = log.lock().unwrap()[before..].to_vec();
+        assert_eq!(ran.len(), 3, "{ran:?}");
+        for scope in [ids(&[]), ids(&["one"]), ids(&["two", "2b"])] {
+            assert!(ran.contains(&scope), "{scope:?} not refreshed: {ran:?}");
+        }
+        assert_eq!(first_title(&one, cx), "one");
+        assert_eq!(first_title(&two, cx), "two+2b");
+        assert_eq!(first_title(&global, cx), "GLOBAL");
+    }
+
+    #[gpui::test]
+    async fn refresh_and_staleness_belong_to_the_panels_own_scope(cx: &mut TestAppContext) {
+        // Only the thread scope fails; the global panel must not look stale.
+        let (store, log, clock) = setup_scoped(cx, |sessions| sessions == ["bad"]);
+        let (thread, cx) =
+            cx.add_window_view(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
+        let global =
+            cx.new_window_entity(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
+        for panel in [&thread, &global] {
+            panel.update_in(cx, |panel, window, cx| panel.set_active(true, window, cx));
+        }
+        thread.update(cx, |panel, cx| {
+            panel.show_thread("T".into(), ids(&["bad"]), cx)
+        });
+        clock.advance(cx, 1);
+        assert_eq!(first_title(&global, cx), "GLOBAL");
+        let thread_rows = thread.read_with(cx, |panel, cx| panel.rows(cx));
+        assert!(
+            matches!(thread_rows.as_slice(), [Row::Error { .. }]),
+            "{thread_rows:?}"
+        );
+
+        // Refresh from the global panel fetches the global scope, not the thread's,
+        // and it is still gated by the global scope's own floor.
+        let before = log.lock().unwrap().len();
+        clock.advance(cx, 31);
+        global.update(cx, |panel, cx| {
+            let scope = panel.scope();
+            panel.store.update(cx, |store, cx| store.refresh(scope, cx))
+        });
+        cx.run_until_parked();
+        assert_eq!(log.lock().unwrap()[before..], [ids(&[])]);
+        assert!(!global.read_with(cx, |panel, cx| panel.notes(cx).stale));
+    }
+
+    #[gpui::test]
+    async fn a_failed_thread_refresh_marks_only_that_thread_stale(cx: &mut TestAppContext) {
+        let failing = Arc::new(AtomicUsize::new(0));
+        let flag = failing.clone();
+        let (store, _, clock) = setup_scoped(cx, move |sessions| {
+            sessions == ["t"] && flag.load(Ordering::SeqCst) > 0
+        });
+        let (thread, cx) =
+            cx.add_window_view(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
+        let global =
+            cx.new_window_entity(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
+        for panel in [&thread, &global] {
+            panel.update_in(cx, |panel, window, cx| panel.set_active(true, window, cx));
+        }
+        thread.update(cx, |panel, cx| {
+            panel.show_thread("T".into(), ids(&["t"]), cx)
+        });
+        clock.advance(cx, 1);
+        failing.store(1, Ordering::SeqCst);
+        clock.advance(cx, 61);
+        assert!(thread.read_with(cx, |panel, cx| panel.notes(cx).stale));
+        assert_eq!(first_title(&thread, cx), "t", "the older tree stays");
+        assert!(!global.read_with(cx, |panel, cx| panel.notes(cx).stale));
+    }
+
+    #[gpui::test]
+    async fn the_jump_highlight_fades(cx: &mut TestAppContext) {
+        let (store, _, clock) = setup(cx, fixture);
+        let (panel, cx) =
+            cx.add_window_view(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
+        panel.update_in(cx, |panel, window, cx| panel.set_active(true, window, cx));
+        cx.run_until_parked();
+        panel.update(cx, |panel, cx| panel.jump_to("deliv/d2a", "deliv/d2a", cx));
+        assert!(panel.read_with(cx, |panel, _| panel.selected.is_some()));
+        clock.advance(cx, 5);
+        assert!(panel.read_with(cx, |panel, _| panel.selected.is_none()));
     }
 }

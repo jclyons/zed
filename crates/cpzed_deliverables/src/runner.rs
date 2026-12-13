@@ -165,27 +165,36 @@ pub async fn run_provider(
 }
 
 /// Decides when a provider run may start. Pure, so the "nothing while hidden",
-/// "one at a time" and "floor" rules are unit tests.
-#[derive(Debug, Default)]
-pub struct RefreshGate {
+/// "one at a time" and "floor" rules are unit tests. The floor is kept per scope:
+/// a thread view's fetch never delays or stands in for the global tree's.
+#[derive(Debug)]
+pub struct RefreshGate<K = ()> {
     visible: bool,
     running: bool,
-    last_started: Option<Instant>,
+    last_started: std::collections::HashMap<K, Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trigger {
-    /// The panel became visible.
+    /// The panel became visible, or switched to a view.
     Shown,
     /// The 60 s tick.
     Tick,
     /// The Refresh button.
     Manual,
-    /// A panel switched to a view whose data is not loaded yet.
-    Scope,
 }
 
-impl RefreshGate {
+impl<K> Default for RefreshGate<K> {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            running: false,
+            last_started: Default::default(),
+        }
+    }
+}
+
+impl<K: std::hash::Hash + Eq + Clone> RefreshGate<K> {
     pub fn set_visible(&mut self, visible: bool) {
         self.visible = visible;
     }
@@ -194,29 +203,46 @@ impl RefreshGate {
         self.running
     }
 
-    /// True (and the run is recorded) when a run may start now.
-    pub fn try_start(&mut self, trigger: Trigger, now: Instant) -> bool {
+    /// Would a run of `scope` be allowed now? (Does not record anything.)
+    pub fn allows(&self, trigger: Trigger, scope: &K, now: Instant) -> bool {
         if !self.visible || self.running {
             return false;
         }
         let since = self
             .last_started
-            .map(|started| now.saturating_duration_since(started));
-        let allowed = match trigger {
-            Trigger::Shown => since.is_none_or(|since| since >= REFRESH_FLOOR),
+            .get(scope)
+            .map(|started| now.saturating_duration_since(*started));
+        match trigger {
+            Trigger::Shown | Trigger::Manual => since.is_none_or(|since| since >= REFRESH_FLOOR),
             Trigger::Tick => since.is_none_or(|since| since >= AUTO_REFRESH),
-            Trigger::Manual => since.is_none_or(|since| since >= REFRESH_FLOOR),
-            Trigger::Scope => true,
-        };
+        }
+    }
+
+    /// Begins one run that covers `scopes` (the caller checked `allows` for each).
+    pub fn start(&mut self, scopes: &[K], now: Instant) {
+        self.running = true;
+        for scope in scopes {
+            self.last_started.insert(scope.clone(), now);
+        }
+    }
+
+    /// True (and the run is recorded) when a run of `scope` may start now.
+    #[cfg(test)]
+    pub fn try_start(&mut self, trigger: Trigger, scope: &K, now: Instant) -> bool {
+        let allowed = self.allows(trigger, scope, now);
         if allowed {
-            self.running = true;
-            self.last_started = Some(now);
+            self.start(std::slice::from_ref(scope), now);
         }
         allowed
     }
 
     pub fn finish(&mut self) {
         self.running = false;
+    }
+
+    /// Forget a scope nobody shows any more.
+    pub fn forget(&mut self, scope: &K) {
+        self.last_started.remove(scope);
     }
 }
 
@@ -304,54 +330,65 @@ mod tests {
 
     #[test]
     fn nothing_starts_while_hidden() {
-        let mut gate = RefreshGate::default();
+        let mut gate = RefreshGate::<()>::default();
         let now = Instant::now();
-        for trigger in [
-            Trigger::Shown,
-            Trigger::Tick,
-            Trigger::Manual,
-            Trigger::Scope,
-        ] {
-            assert!(!gate.try_start(trigger, now));
+        for trigger in [Trigger::Shown, Trigger::Tick, Trigger::Manual] {
+            assert!(!gate.try_start(trigger, &(), now));
         }
         assert!(!gate.is_running());
     }
 
     #[test]
     fn shown_starts_one_run_and_only_one_at_a_time() {
-        let mut gate = RefreshGate::default();
+        let mut gate = RefreshGate::<()>::default();
         gate.set_visible(true);
         let now = Instant::now();
-        assert!(gate.try_start(Trigger::Shown, now));
-        assert!(!gate.try_start(Trigger::Manual, now + Duration::from_secs(100)));
+        assert!(gate.try_start(Trigger::Shown, &(), now));
+        assert!(!gate.try_start(Trigger::Manual, &(), now + Duration::from_secs(100)));
         gate.finish();
-        assert!(gate.try_start(Trigger::Manual, now + Duration::from_secs(100)));
+        assert!(gate.try_start(Trigger::Manual, &(), now + Duration::from_secs(100)));
     }
 
     #[test]
     fn manual_refresh_has_a_floor_and_the_tick_waits_sixty_seconds() {
-        let mut gate = RefreshGate::default();
+        let mut gate = RefreshGate::<()>::default();
         gate.set_visible(true);
         let t0 = Instant::now();
-        assert!(gate.try_start(Trigger::Shown, t0));
+        assert!(gate.try_start(Trigger::Shown, &(), t0));
         gate.finish();
-        assert!(!gate.try_start(Trigger::Manual, t0 + Duration::from_secs(29)));
-        assert!(gate.try_start(Trigger::Manual, t0 + Duration::from_secs(30)));
+        assert!(!gate.try_start(Trigger::Manual, &(), t0 + Duration::from_secs(29)));
+        assert!(gate.try_start(Trigger::Manual, &(), t0 + Duration::from_secs(30)));
         gate.finish();
-        assert!(!gate.try_start(Trigger::Tick, t0 + Duration::from_secs(89)));
-        assert!(gate.try_start(Trigger::Tick, t0 + Duration::from_secs(90)));
+        assert!(!gate.try_start(Trigger::Tick, &(), t0 + Duration::from_secs(89)));
+        assert!(gate.try_start(Trigger::Tick, &(), t0 + Duration::from_secs(90)));
+    }
+
+    #[test]
+    fn the_floor_is_per_scope() {
+        let mut gate = RefreshGate::<&str>::default();
+        gate.set_visible(true);
+        let t0 = Instant::now();
+        assert!(gate.try_start(Trigger::Shown, &"global", t0));
+        gate.finish();
+        // A different scope is not held back by the global fetch...
+        assert!(gate.try_start(Trigger::Shown, &"thread", t0 + Duration::from_secs(1)));
+        gate.finish();
+        // ...but each keeps its own floor.
+        assert!(!gate.try_start(Trigger::Manual, &"global", t0 + Duration::from_secs(10)));
+        assert!(!gate.try_start(Trigger::Manual, &"thread", t0 + Duration::from_secs(10)));
+        assert!(gate.try_start(Trigger::Manual, &"global", t0 + Duration::from_secs(31)));
     }
 
     #[test]
     fn hiding_and_showing_again_within_the_floor_does_not_respawn() {
-        let mut gate = RefreshGate::default();
+        let mut gate = RefreshGate::<()>::default();
         gate.set_visible(true);
         let t0 = Instant::now();
-        assert!(gate.try_start(Trigger::Shown, t0));
+        assert!(gate.try_start(Trigger::Shown, &(), t0));
         gate.finish();
         gate.set_visible(false);
         gate.set_visible(true);
-        assert!(!gate.try_start(Trigger::Shown, t0 + Duration::from_secs(5)));
-        assert!(gate.try_start(Trigger::Shown, t0 + Duration::from_secs(31)));
+        assert!(!gate.try_start(Trigger::Shown, &(), t0 + Duration::from_secs(5)));
+        assert!(gate.try_start(Trigger::Shown, &(), t0 + Duration::from_secs(31)));
     }
 }

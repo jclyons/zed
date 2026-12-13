@@ -1102,16 +1102,29 @@ impl Sidebar {
             .unwrap_or_default();
         let parents = self.hierarchy.store.read(cx).hierarchy().parents.clone();
         let restore = agent_ui::terminal_restore_store::TerminalRestoreStore::try_global(cx);
+        // A CLOSED thread's own session is not included (ended sub-threads roll up only
+        // in the global view); its live children still are. Open terminals are exactly
+        // the ones the metadata store still lists.
+        let live: HashSet<RowKey> =
+            agent_ui::terminal_thread_metadata_store::TerminalThreadMetadataStore::try_global(cx)
+                .map(|store| {
+                    store
+                        .read(cx)
+                        .entries()
+                        .map(|terminal| terminal_key(terminal.terminal_id))
+                        .collect()
+                })
+                .unwrap_or_default();
         // A row's collector session is the target of its saved `claude attach <id>`;
         // plain terminals and agent threads have none and are skipped.
         let sessions = cpzed_deliverables::session_ids(&parents, key, |row| match row {
-            RowKey::Terminal(id) => restore
+            RowKey::Terminal(id) if live.contains(row) => restore
                 .as_ref()
                 .and_then(|store| store.read(cx).state(id).init_command)
                 .and_then(|command| {
                     agent_ui::terminal_restore::attach_target(&command).map(str::to_owned)
                 }),
-            RowKey::Thread(_) => None,
+            RowKey::Terminal(_) | RowKey::Thread(_) => None,
         });
         let Some(workspace) = self
             .multi_workspace
@@ -1133,11 +1146,10 @@ impl Sidebar {
         let items = sidebar
             .read_with(cx, |sidebar, cx| sidebar.row_menu_items(key, cx))
             .unwrap_or_default();
-        let menu = Self::append_show_in_deliverables(menu, sidebar, key);
         if items.is_empty() {
-            return menu;
+            return Self::append_show_in_deliverables(menu, sidebar, key);
         }
-        let mut menu = menu;
+        let mut menu = menu.separator();
         for item in items {
             let key = key.clone();
             let sidebar = sidebar.clone();
@@ -1207,7 +1219,7 @@ impl Sidebar {
                 ),
             };
         }
-        menu
+        Self::append_show_in_deliverables(menu, sidebar, key)
     }
 
     /// Append "New Section…" to a project header's menu.
