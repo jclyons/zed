@@ -6,8 +6,7 @@ use std::sync::Arc;
 use gpui::{
     Action, App, AsyncWindowContext, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement, Pixels, Render, SharedString,
-    StatefulInteractiveElement as _, Styled, Subscription, WeakEntity, Window, actions, div,
-    px,
+    StatefulInteractiveElement as _, Styled, Subscription, WeakEntity, Window, actions, div, px,
 };
 use theme::ActiveTheme as _;
 use ui::{
