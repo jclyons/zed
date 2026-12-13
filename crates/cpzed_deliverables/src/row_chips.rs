@@ -584,15 +584,16 @@ mod tests {
         fail(&rig, cx);
         for run in 1..=5 {
             rig.advance(cx, 61);
+            // Keep the chips young so only the failure count can expire them here (the age rule
+            // has its own test).
+            rig.store.update(cx, |store, _| {
+                store.chips_at = Some((store.clock)());
+            });
             rig.draw(cx, &ROWS);
             rig.poll(cx);
             let shown = rig.draw(cx, &ROWS)[0].is_some();
-            // 5 x 61 s = 305 s would also trip the age rule, so stay under it: see below.
-            if run < 4 {
-                assert!(shown, "run {run}: the last good chips are kept");
-            }
+            assert_eq!(shown, run < 5, "after {run} failed run(s)");
         }
-        assert!(rig.draw(cx, &ROWS).iter().all(Option::is_none));
         // A good run brings them back.
         rig.store.update(cx, |store, _| {
             store.provider = Arc::new(|_: &[String]| Box::pin(async { Ok(REPLY.to_string()) }));

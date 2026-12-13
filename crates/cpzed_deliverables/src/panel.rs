@@ -40,6 +40,10 @@ fn tab_underline(active: bool, colors: &theme::ThemeColors) -> gpui::Hsla {
     }
 }
 
+/// The pin/follow toggle is hidden until the sidebar calls `follow_thread` on a selection change
+/// (a separate ticket): until then it would change nothing.
+const FOLLOW_TOGGLE_SHOWN: bool = false;
+
 const PANEL_KEY: &str = "DeliverablesPanel";
 
 /// Which tree the panel shows.
@@ -221,7 +225,8 @@ impl DeliverablesPanel {
             return;
         }
         match target {
-            OpenTarget::Url(url) => cx.open_url(url),
+            OpenTarget::Url(url) if rows::is_web_url(url) => cx.open_url(url),
+            OpenTarget::Url(_) => {}
             OpenTarget::File(path) => {
                 if let Some(workspace) = self.workspace.as_ref().and_then(|w| w.upgrade()) {
                     let path = std::path::PathBuf::from(path);
@@ -1016,7 +1021,7 @@ impl Render for DeliverablesPanel {
                         )
                     })
                     .child(div().flex_1())
-                    .when(thread_view, |this| {
+                    .when(thread_view && FOLLOW_TOGGLE_SHOWN, |this| {
                         // Pin (stay on this thread) or follow the sidebar selection.
                         this.child(
                             IconButton::new(

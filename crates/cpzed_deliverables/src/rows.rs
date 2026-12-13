@@ -32,6 +32,14 @@ pub fn ticket_url(reference: &str) -> Option<String> {
     (project_ok && number_ok).then(|| format!("{JIRA_BROWSE}{reference}"))
 }
 
+/// Only http(s) links are ever handed to the system opener (a collector or a hand-edited file
+/// must not be able to open `file:`, `javascript:` or app-scheme URLs).
+pub fn is_web_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    (lower.starts_with("https://") || lower.starts_with("http://"))
+        && !url.chars().any(char::is_whitespace)
+}
+
 /// What a click on a deliverable row opens: a doc its file, a PR its URL.
 pub fn deliverable_target(d: &Deliverable) -> Option<OpenTarget> {
     if d.is_doc() {
@@ -40,7 +48,7 @@ pub fn deliverable_target(d: &Deliverable) -> Option<OpenTarget> {
     }
     d.url
         .as_ref()
-        .filter(|url| !url.is_empty())
+        .filter(|url| is_web_url(url))
         .map(|url| OpenTarget::Url(url.clone()))
 }
 
@@ -511,6 +519,22 @@ mod tests {
             deliverable_target(&doc("pr", "o/r#2", Some(""), None)),
             None
         );
+        for bad in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "zed://settings",
+            "ssh://host",
+            "ftp://x/y",
+            "https:// x",
+            "//evil.example/x",
+        ] {
+            assert_eq!(
+                deliverable_target(&doc("pr", "o/r#2", Some(bad), None)),
+                None,
+                "{bad}"
+            );
+        }
+        assert!(deliverable_target(&doc("pr", "o/r#2", Some("HTTP://x/y"), None)).is_some());
         let file = doc("doc", "/tmp/design.md", None, None);
         assert_eq!(
             deliverable_target(&file),

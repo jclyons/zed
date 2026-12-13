@@ -541,6 +541,72 @@ class WorkstreamsFile(Base):
                 f.write(self.seed_file)
         self.assertEqual(self.run_cli("tree", "--json", "--all").returncode, 0)
 
+    def test_a_node_cannot_repeat_its_own_key_as_its_link_or_back(self):
+        self.seed()
+        self.run_cli("key", "w1", "CPZED-99")
+        before = self.rd()
+        r = self.run_cli("link", "w1", "ticket", "CPZED-99", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("already a key", r.stderr)
+        self.run_cli("link", "w1", "ticket", "CPZED-98")
+        r = self.run_cli("key", "w1", "CPZED-98", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("already the link", r.stderr)
+        self.assertEqual(json.loads(self.rd())["workstreams"][0]["tasks"][0]["link"]["ref"], "CPZED-98")
+        self.assertNotEqual(before, "")
+        self.assertEqual(self.run_cli("tree", "--json", "--all").returncode, 0)  # the file still loads
+
+    def load_script(self):
+        import importlib.machinery, importlib.util
+        loader = importlib.machinery.SourceFileLoader("cpzed_deliverables_under_test", BIN)
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+
+    def test_the_pre_write_check_refuses_a_document_the_loader_would_reject(self):
+        self.seed()
+        mod = self.load_script()
+        doc = json.loads(self.rd())
+        doc["workstreams"][0]["tasks"][0]["link"] = {"kind": "ticket", "ref": "cpzed-w1"}  # = its own key
+        with self.assertRaises(SystemExit) as caught:
+            mod.check_doc(doc, "x.json", writing=True)
+        self.assertIn("refusing", str(caught.exception))
+        self.assertIn("nothing was written", str(caught.exception))
+        mod.check_doc(doc, "x.json", dup_keys=False, writing=True)  # repair mode lets it through
+
+    def test_a_file_with_duplicate_keys_can_still_be_repaired(self):
+        self.seed()
+        self.run_cli("item", "add", "i1", "--task", "w1", "--title", "i", "--key", "CPZED-I1")
+        self.run_cli("item", "add", "i2", "--task", "w1", "--title", "j", "--key", "CPZED-I2")
+
+        def dup(d):
+            t = d["workstreams"][0]["tasks"][0]
+            t["items"][0]["keys"] = ["CPZED-W1"]  # = the task's key
+            t["items"][1]["link"] = {"kind": "ticket", "ref": "cpzed-w1"}
+            t["link"] = {"kind": "ticket", "ref": "CPZED-W1"}
+        self.hand_edit(dup)
+        for args in (("tree", "--json", "--all"), ("ws", "list"), ("key", "i2", "X1")):
+            r = self.run_cli(*args, check=False)
+            self.assertNotEqual(r.returncode, 0, args)
+            self.assertIn("duplicate key", r.stderr)
+        self.run_cli("key", "i1", "CPZED-W1", "--rm")  # repair verbs load and write the file
+        self.assertEqual(json.loads(self.rd())["workstreams"][0]["tasks"][0]["items"][0]["keys"], [])
+        self.run_cli("link", "i2", "--rm")
+        self.run_cli("link", "w1", "--rm")
+        self.assertEqual(self.run_cli("tree", "--json", "--all").returncode, 0)  # fully repaired
+
+    def test_node_rm_and_ws_rm_repair_a_file_with_duplicate_keys(self):
+        self.seed()
+        self.run_cli("item", "add", "i1", "--task", "w1", "--title", "i")
+        self.hand_edit(lambda d: d["workstreams"][0]["tasks"][0]["items"][0].__setitem__("keys", ["CPZED-W1"]))
+        self.assertNotEqual(self.run_cli("tree", "--json", "--all", check=False).returncode, 0)
+        self.run_cli("node", "rm", "i1")
+        self.assertEqual(self.run_cli("tree", "--json", "--all").returncode, 0)
+        self.hand_edit(lambda d: d["workstreams"][0]["tasks"][0].__setitem__("keys", ["A", "a"]))
+        self.ws("rm", "winddown", "--force")
+        self.assertEqual(self.doc()["workstreams"], [])
+
     def test_set_moves_between_parents(self):
         self.seed()
         self.ws("add", "other", "--title", "o")
