@@ -19,8 +19,10 @@ D1c (independent hierarchy Workstream > Task > Item; each node may `link` to ONE
   cpzed-deliverables deliverable add ID doc:PATH | node doc: `set ID --doc PATH` (task/item) | set doc PATH --decision pending|answered
   D3: a doc deliverable reports Markdown checkbox counts (`- [x]`/`- [ ]`) as progress, "needs the user's decision"
   bullets as a decision count (manual `set doc PATH --decision` wins), a missing file as `blocked`. A node's Jira `link`
-  gets a read-only `status` via ONE batched `acli` call (hard 10 s timeout; failure -> status "unknown", reason
-  "Jira unreachable"; a key listed in JIRA-PENDING.md -> status "todo", reason "queued"); it never counts toward progress.
+  gets a read-only `status` via ONE batched `acli` call (timeout = min(10 s, what is left of the 8 s tree budget);
+  failure -> status "unknown", reason "Jira unreachable"; a key JIRA-PENDING.md says is to be created (`create KEY`,
+  `NEW KEY`, `KEY (placeholder)`) -> "todo"/"queued" unless Jira knows it); it never counts toward progress.
+  A doc counts as ONE deliverable in node progress (done when every checkbox is checked).
   Ids are short slugs (w1, deliv); link kinds: workstream epic, task ticket, item sub-task.
   A PR is a deliverable of a task/item: explicit (deliverable add) beats ledger key, then title key.
   States: queued | building | review | done | parked. The workstreams file is written ONLY by these verbs;
@@ -565,7 +567,8 @@ def load_refs(want_pr, want_br, force=False, now=None, deadline=None):
             disk = read_json(cache_path, {"version": 1, "refs": {}, "meta": {}})
             disk.setdefault("refs", {}).update({k: v for k, v in refs.items()
                                                 if v.get("fetched_at", 0) >= now or k not in disk["refs"]})
-            disk.setdefault("meta", {}).update(meta)
+            # jira_failed_at belongs to jira_statuses: never restore a stale copy of it from this run's snapshot
+            disk.setdefault("meta", {}).update({k: v for k, v in meta.items() if k != "jira_failed_at"})
             write_atomic(cache_path, disk)
 
     return refs, errors
@@ -1340,7 +1343,8 @@ def node_docs(n):
 
 
 def jira_pending_keys(refs):
-    """The refs that appear in JIRA-PENDING.md (writes not yet made to Jira): their ticket is `queued`."""
+    """The refs JIRA-PENDING.md says are still to be CREATED: a line with `create KEY`, `NEW KEY` or
+    `KEY (placeholder|queued|new)`. A key mentioned only as context (comment on / under KEY) is not queued."""
     path = os.environ.get("CPZED_JIRA_PENDING") or os.path.join(home(), "code", "cpzed-sandbox", "designs",
                                                                 "JIRA-PENDING.md")
     try:
@@ -1348,14 +1352,18 @@ def jira_pending_keys(refs):
             text = f.read()
     except OSError:
         return set()
-    return {r for r in refs if re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(r), text)}
+    def creates(r):
+        k = r"(?<![\w-])%s(?![\w-])" % re.escape(r)
+        return re.search(r"\b(?:create|new)\s+" + k, text, re.I) or re.search(
+            k + r"\s*\(\s*(?:placeholder|queued|new)\s*\)", text, re.I)
+    return {r for r in refs if creates(r)}
 
 
 def jira_timeout():
     return float(os.environ.get("CPZED_DELIVERABLES_JIRA_TIMEOUT", "10"))
 
 
-def acli_fetch(keys):
+def acli_fetch(keys, timeout=None):
     """ONE batched `acli` search for all keys, hard timeout. -> {key: {"status": name, "category": key|None}}.
     Raises RuntimeError("Jira unreachable") for a missing, unauthorised, failing, hanging or garbled acli."""
     argv = [os.environ.get("CPZED_ACLI") or "acli", "jira", "workitem", "search", "--jql",
@@ -1366,7 +1374,7 @@ def acli_fetch(keys):
     except OSError:
         raise RuntimeError("Jira unreachable")
     try:
-        out, _ = p.communicate(timeout=jira_timeout())
+        out, _ = p.communicate(timeout=jira_timeout() if timeout is None else timeout)
     except subprocess.TimeoutExpired:
         with contextlib.suppress(OSError):
             os.killpg(p.pid, signal.SIGKILL)
@@ -1395,21 +1403,21 @@ def acli_fetch(keys):
     return res
 
 
-def jira_statuses(refs, force=False):
+def jira_statuses(refs, force=False, deadline=None):
     """-> {ref: {"status", "reason"?, "stale"?}} for Jira link refs; never raises, never counts toward progress.
-    JIRA-PENDING keys are `todo`/`queued` without any acli call. Cache: TTL 600 s, Done tickets frozen; after a
-    failure acli is not asked again for the backoff window (a down Jira must not cost 10 s per refresh)."""
+    ONE batched acli call whose timeout is min(10 s, what is left of `deadline`), so the whole tree stays inside
+    the panel's 10 s kill. The attempt marker (meta.jira_failed_at) is written BEFORE acli is spawned, so even a
+    killed collector starts the backoff; success clears it. acli is killed on give-up (no orphan).
+    Cache: TTL 600 s, Done tickets frozen. A ref in JIRA-PENDING.md (to be created) is `todo`/`queued` unless
+    Jira (or the cache) knows a real status, which always wins."""
     out = {}
     pending = jira_pending_keys(refs)
-    for r in pending:
-        out[r] = {"status": "todo", "reason": "queued"}
-    want = sorted(set(refs) - pending)
-    if not want:
-        return out
+    want = sorted(set(refs))
     now = time.time()
     t = float(os.environ.get("CPZED_DELIVERABLES_JIRA_TTL", "600"))
     backoff = float(os.environ.get("CPZED_DELIVERABLES_JIRA_BACKOFF", "120"))
     cache_path = os.path.join(ddir(), ".cache.json")
+    cache_lock = os.path.join(ddir(), ".cache.lock")
     cache = read_json(cache_path, {})
     cache = cache if isinstance(cache, dict) else {}
     jc = cache.get("jira") if isinstance(cache.get("jira"), dict) else {}
@@ -1417,7 +1425,7 @@ def jira_statuses(refs, force=False):
 
     def entry(k):
         e = jc.get(k)
-        return e if isinstance(e, dict) and isinstance(e.get("status"), str) else None
+        return e if isinstance(e, dict) and (isinstance(e.get("status"), str) or e.get("missing") is True) else None
 
     def fresh(k):
         e = entry(k)
@@ -1427,52 +1435,61 @@ def jira_statuses(refs, force=False):
             return True
         return (not force) and now - e.get("fetched_at", 0) < t
 
-    need = [k for k in want if not fresh(k)]
-    failed = newly_failed = False
-    if need:
-        if not force and now - meta.get("jira_failed_at", 0) < backoff:
-            failed = True
-        else:
-            try:
-                got = acli_fetch(need)
-            except RuntimeError:
-                failed = newly_failed = True
-            else:
-                for k, v in got.items():
-                    jc[k] = {"fetched_at": now, "status": v["status"], "category": v["category"]}
-                for k in need:
-                    if k not in got:  # asked, not returned: no such ticket or no access
-                        jc.pop(k, None)
-                meta.pop("jira_failed_at", None)
-    if newly_failed:
-        meta["jira_failed_at"] = now
-    if need:
-        with locked(os.path.join(ddir(), ".cache.lock")):
+    def mutate_cache(fn):
+        with locked(cache_lock):
             disk = read_json(cache_path, {})
             disk = disk if isinstance(disk, dict) else {}
             disk.setdefault("version", 1)
             disk.setdefault("refs", {})
-            dj = disk.setdefault("jira", {})
-            dj.update({k: v for k, v in jc.items() if k in need or k not in dj})
-            for k in need:
-                if k not in jc:
-                    dj.pop(k, None)
-            dm = disk.setdefault("meta", {})
-            if newly_failed:
-                dm["jira_failed_at"] = now
-            elif not failed:
-                dm.pop("jira_failed_at", None)
+            disk.setdefault("jira", {})
+            disk.setdefault("meta", {})
+            fn(disk)
             write_atomic(cache_path, disk)
+
+    need = [k for k in want if not fresh(k)]
+    failed = False
+    if need:
+        if not force and now - meta.get("jira_failed_at", 0) < backoff:
+            failed = True
+        else:
+            tmo = jira_timeout()
+            if deadline is not None:
+                tmo = min(tmo, deadline.left() - 0.3)
+            if tmo < 0.5:
+                failed = True
+            else:
+                mutate_cache(lambda d: d["meta"].__setitem__("jira_failed_at", now))  # the attempt, before acli
+                try:
+                    got = acli_fetch(need, tmo)
+                except RuntimeError:
+                    failed = True
+                else:
+                    def ok(d):
+                        for k, v in got.items():
+                            d["jira"][k] = {"fetched_at": now, "status": v["status"], "category": v["category"]}
+                        for k in need:
+                            if k not in got:  # asked, not returned: cached as missing under the same TTL
+                                d["jira"][k] = {"fetched_at": now, "missing": True}
+                        d["meta"].pop("jira_failed_at", None)
+                    mutate_cache(ok)
+                    for k in need:
+                        if k in got:
+                            jc[k] = {"fetched_at": now, "status": got[k]["status"], "category": got[k]["category"]}
+                        else:
+                            jc[k] = {"fetched_at": now, "missing": True}
     for k in want:
         e = entry(k)
-        if e and not (failed and k in need):
+        if e and e.get("missing"):
+            out[k] = {"status": "todo", "reason": "queued"} if k in pending else \
+                {"status": "not found", "reason": "not found in Jira"}
+        elif e and not (failed and k in need):
             out[k] = {"status": e["status"]}
         elif e:  # Jira unreachable: the last known status, marked stale
             out[k] = {"status": e["status"], "stale": True}
-        elif failed:
-            out[k] = {"status": "unknown", "reason": "Jira unreachable"}
+        elif k in pending:
+            out[k] = {"status": "todo", "reason": "queued"}
         else:
-            out[k] = {"status": "unknown", "reason": "not found in Jira"}
+            out[k] = {"status": "unknown", "reason": "Jira unreachable"}
     return out
 
 
@@ -1511,7 +1528,7 @@ def cmd_tree(args):
     if link_refs:  # concurrent with gh: the whole tree stays within max(gh budget, Jira timeout)
         def run_jira():
             try:
-                jira.update(jira_statuses(link_refs, bool(args.refresh)))
+                jira.update(jira_statuses(link_refs, bool(args.refresh), dl))
             except Exception:  # a Jira problem never breaks the tree
                 jira.update({r: {"status": "unknown", "reason": "Jira unreachable"} for r in link_refs})
         jira_thread = threading.Thread(target=run_jira, daemon=True)
@@ -1729,9 +1746,9 @@ def cmd_tree(args):
         units = [c["progress"]["total"] and c["progress"]["done"] == c["progress"]["total"] for c in children]
         done = sum(1 for u in units if u) + sum(1 for p in counted if pr_installed(p, tracking))
         total = len(children) + len(counted)
-        for dc in docs:  # a doc contributes its checkboxes (or one unit); a missing doc is 0/1
-            done += dc["progress"]["done"]
-            total += dc["progress"]["total"]
+        for dc in docs:  # a doc is ONE deliverable: done only when all its checkboxes are checked (row shows 3/5)
+            done += dc["progress"]["done"] == dc["progress"]["total"]
+            total += 1
         if not total:
             done, total = (1 if n.get("state") == "done" else 0), 1
         prog, reason = rollup(done, total, n.get("state", "queued"))
@@ -1752,7 +1769,7 @@ def cmd_tree(args):
         return row
 
     if jira_thread:
-        jira_thread.join()
+        jira_thread.join(max(0.5, dl.left() + 1))
     out_ws = [r for r in (build(w, "workstream", False) for w in doc["workstreams"] if shown(w)) if r]
     out = {"version": 2, "kind": "tree", "project": project, "as_of": iso(min(as_of)),
            "stale": bool(errors), "install_tracking": tracking,
