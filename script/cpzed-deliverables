@@ -8,15 +8,25 @@ Design: designs/deliverables-pane.md (sandbox repo), ticket D1. Python 3 stdlib 
   cpzed-deliverables list [--session NAME] [--json]
   cpzed-deliverables status --session <id|name> --json [--refresh]
 
+D1b (workstreams -> tickets -> PRs; epic = workstream, see the design addendum 2026-12-12):
+  cpzed-deliverables ws add KEY --title T [--group G] [--state S] [--doc PATH] [--project P]   (upsert)
+  cpzed-deliverables ws rm KEY [--force] | ws list | ws repos [REPO ...]
+  cpzed-deliverables ticket add KEY --ws WS --title T [--state S] [--alias A ...] [--session NAME ...]   (upsert)
+  cpzed-deliverables ticket set KEY [--title T] [--state S] [--ws WS] | alias KEY ALIAS [--rm]
+                     | own KEY SESSION [--rm] | rm KEY
+  cpzed-deliverables tree --project P [--session ID ...] [--all] --json [--refresh]   (schema tree-v1)
+  States: queued | building | review | done | parked. The workstreams file is written ONLY by ws/ticket.
+
 Files (all under $CPZED_DELIVERABLES_DIR, default ~/.claude/deliverables):
   <session>.json   manifest of refs (only writer: this CLI; flock + atomic replace)
-  .cache.json      ref-keyed cache (shared by every session)
+  .cache.json      ref-keyed cache (shared by every session) + per-repo `gh pr list` discovery ("lists")
+  workstreams/<project>.json   workstreams + tickets (flock + atomic replace; PRs are always derived)
   deployed.json    optional {"commit": sha, "version": str}: the deployed build (for "Released")
 
 Environment (all optional; tests point them at a temp prefix):
   CPZED_SESSION, CPZED_DEFAULT_REPO (jclyons/zed), CPZED_LEDGER (merge-ledger.json),
   CPZED_ZED_GIT (bare repo for `zed:` branches), CPZED_BASE_REF (origin/main),
-  CPZED_DELIVERABLES_TTL (120), CPZED_DELIVERABLES_BUDGET (8 seconds of network per status),
+  CPZED_DELIVERABLES_TTL (120), CPZED_DELIVERABLES_LIST_TTL (600, `gh pr list` discovery), CPZED_PROJECT (cpzed), CPZED_DELIVERABLES_BUDGET (8 seconds of network per status),
   CPZED_DELIVERABLES_TEST_HOLD_MS (test hook: sleep inside the add critical section).
 """
 import argparse
@@ -429,14 +439,23 @@ def finish_state(done, total, steps, blocked=False):
 TICKET_RE = re.compile(r"^([A-Z][A-Z0-9]*-[A-Za-z0-9-]+):")
 
 
-def ticket_for(led, title):
-    """(ticket, ticket_source): merge-ledger `ticket` first, else the PR-title key, else (None, None)."""
-    if led and led.get("ticket"):
-        return led["ticket"], "ledger"
+def ticket_candidates(led, title):
+    """[(key, source)] in priority order: a non-blank string ledger `ticket`, then the PR-title key.
+    A non-string or blank ledger ticket is ignored (never emitted), so `ticket` stays string|null."""
+    out = []
+    t = (led or {}).get("ticket")
+    if isinstance(t, str) and t.strip():
+        out.append((t.strip(), "ledger"))
     m = TICKET_RE.match(title or "")
     if m:
-        return m.group(1), "title"
-    return None, None
+        out.append((m.group(1), "title"))
+    return out
+
+
+def ticket_for(led, title):
+    """(ticket, ticket_source): merge-ledger `ticket` first, else the PR-title key, else (None, None)."""
+    c = ticket_candidates(led, title)
+    return c[0] if c else (None, None)
 
 
 def pr_item(kind_ref, rec, auto, shared, error, entry_ref=None, title=None):
@@ -462,7 +481,7 @@ def pr_item(kind_ref, rec, auto, shared, error, entry_ref=None, title=None):
     return item
 
 
-def load_refs(want_pr, want_br, force=False, now=None):
+def load_refs(want_pr, want_br, force=False, now=None, deadline=None):
     """Cache + fetch layer, callable without a session (D1b's `tree` reuses it).
 
     want_pr: {repo: {numbers}}, want_br: {repo: {branches}}. Returns (refs, errors): refs is the ref-keyed
@@ -490,7 +509,7 @@ def load_refs(want_pr, want_br, force=False, now=None):
         return (not force) and now - e.get("fetched_at", 0) < t
 
     errors = {}  # repo -> message
-    dl = Deadline(budget())
+    dl = deadline or Deadline(budget())
     fetched_any = False
     for repo in sorted(set(want_pr) | set(want_br)):
         need_n = sorted(n for n in want_pr.get(repo, ()) if not fresh(pr_key(repo, n)))
@@ -525,16 +544,6 @@ def cmd_status(args):
     now = time.time()
     mans = all_manifests()
 
-    # needed keys across THIS session (explicit prs + branches)
-    want_pr, want_br = {}, {}
-    for m in mans:
-        for i in m["items"]:
-            if i.get("kind") == "pr":
-                repo, n = split_pr(i["ref"])
-                want_pr.setdefault(repo, set()).add(n)
-            elif i.get("kind") == "branch":
-                repo, b = split_branch(i["ref"])
-                want_br.setdefault(repo, set()).add(b)
     mine_pr, mine_br = {}, {}
     for i in manifest["items"]:
         if i.get("kind") == "pr":
@@ -619,6 +628,530 @@ def cmd_status(args):
     print(json.dumps(out, indent=2, sort_keys=True))
 
 
+# ---------- D1b: workstreams file (workstreams = epics -> tickets; PRs are always derived) ----------
+
+WS_STATES = ("queued", "building", "review", "done", "parked")
+KEY_RE = re.compile(r"[A-Z][A-Z0-9]*-[A-Za-z0-9-]+")
+NAME_RE = re.compile(r"\w[\w.-]*")
+
+
+def norm_key(s):
+    return " ".join(str(s).split()).casefold()
+
+
+def project_name(args):
+    p = getattr(args, "project", None) or os.environ.get("CPZED_PROJECT") or "cpzed"
+    if not NAME_RE.fullmatch(p):
+        raise SystemExit("bad project name %r" % p)
+    return p
+
+
+def ws_path(project):
+    return os.path.join(ddir(), "workstreams", project + ".json")
+
+
+def ws_lock(project):
+    return os.path.join(ddir(), "workstreams", "." + project + ".lock")
+
+
+def load_ws(project):
+    doc = read_json(ws_path(project), None)
+    if not isinstance(doc, dict):
+        doc = {}
+    doc["version"] = VERSION
+    doc["project"] = project
+    if not isinstance(doc.get("repos"), list) or not doc["repos"]:
+        doc["repos"] = [default_repo()]
+    if not isinstance(doc.get("workstreams"), list):
+        doc["workstreams"] = []
+    for ws in doc["workstreams"]:
+        if isinstance(ws, dict):
+            if not isinstance(ws.get("tickets"), list):
+                ws["tickets"] = []
+            for t in ws["tickets"]:
+                if isinstance(t, dict):
+                    if not isinstance(t.get("aliases"), list):
+                        t["aliases"] = []
+                    if not isinstance(t.get("sessions"), list):
+                        t["sessions"] = []
+    doc["workstreams"] = [w for w in doc["workstreams"] if isinstance(w, dict) and w.get("key")]
+    for ws in doc["workstreams"]:
+        ws["tickets"] = [t for t in ws["tickets"] if isinstance(t, dict) and t.get("key")]
+    return doc
+
+
+def ws_mutate(args, fn):
+    """Read-modify-write the workstreams file under flock; fn(doc) edits doc and returns a message.
+    A SystemExit from fn aborts before anything is written."""
+    project = project_name(args)
+    os.makedirs(os.path.dirname(ws_path(project)), exist_ok=True)
+    with locked(ws_lock(project)):
+        doc = load_ws(project)
+        if os.environ.get("CPZED_DELIVERABLES_TEST_HOLD_MS"):
+            time.sleep(int(os.environ["CPZED_DELIVERABLES_TEST_HOLD_MS"]) / 1000.0)
+        msg = fn(doc)
+        write_atomic(ws_path(project), doc)
+    print(msg)
+
+
+def need_key(key):
+    if not KEY_RE.fullmatch(key):
+        raise SystemExit("bad key %r (want e.g. CPZED-W1)" % key)
+    return key
+
+
+def need_state(state):
+    if state not in WS_STATES:
+        raise SystemExit("bad state %r (want one of %s)" % (state, ", ".join(WS_STATES)))
+    return state
+
+
+def need_session(name):
+    if not NAME_RE.fullmatch(name):
+        raise SystemExit("bad session name %r" % name)
+    return name
+
+
+def find_ws(doc, key):
+    k = norm_key(key)
+    return next((w for w in doc["workstreams"] if norm_key(w["key"]) == k), None)
+
+
+def find_ticket(doc, key):
+    k = norm_key(key)
+    for w in doc["workstreams"]:
+        for t in w["tickets"]:
+            if norm_key(t["key"]) == k:
+                return w, t
+    return None, None
+
+
+def names_free(doc, names, mine=None):
+    """Every key/alias names exactly one ticket: refuse a name another ticket already owns."""
+    taken = {}
+    for w in doc["workstreams"]:
+        for t in w["tickets"]:
+            if t is mine:
+                continue
+            for n in [t["key"]] + list(t["aliases"]):
+                taken[norm_key(n)] = t["key"]
+    for n in names:
+        if norm_key(n) in taken:
+            raise SystemExit("%r already names ticket %s" % (n, taken[norm_key(n)]))
+
+
+def uniq_add(lst, v):
+    if v not in lst:
+        lst.append(v)
+
+
+def cmd_ws_add(args):
+    def fn(doc):
+        need_key(args.key)
+        if args.state:
+            need_state(args.state)
+        w = find_ws(doc, args.key)
+        verb = "updated"
+        if w is None:
+            if not args.title:
+                raise SystemExit("ws add: --title is required for a new workstream")
+            w = {"key": args.key, "title": args.title, "group": "", "state": "queued", "doc": "", "tickets": []}
+            doc["workstreams"].append(w)
+            verb = "added"
+        for field in ("title", "group", "state", "doc"):
+            v = getattr(args, field)
+            if v is not None:
+                w[field] = v
+        return "%s workstream %s" % (verb, w["key"])
+    ws_mutate(args, fn)
+
+
+def cmd_ws_rm(args):
+    def fn(doc):
+        w = find_ws(doc, args.key)
+        if w is None:
+            return "removed 0"
+        if w["tickets"] and not args.force:
+            raise SystemExit("workstream %s still has %d ticket(s); pass --force to remove them too"
+                             % (w["key"], len(w["tickets"])))
+        doc["workstreams"].remove(w)
+        return "removed workstream %s (%d ticket(s))" % (w["key"], len(w["tickets"]))
+    ws_mutate(args, fn)
+
+
+def cmd_ws_list(args):
+    print(json.dumps(load_ws(project_name(args)), indent=2, sort_keys=True))
+
+
+def cmd_ws_repos(args):
+    def fn(doc):
+        if args.repos:
+            for r in args.repos:
+                if not re.fullmatch(r"[\w.-]+/[\w.-]+", r):
+                    raise SystemExit("bad repo %r (want owner/name)" % r)
+            doc["repos"] = list(dict.fromkeys(args.repos))
+        return "repos: " + " ".join(doc["repos"])
+    ws_mutate(args, fn)
+
+
+def cmd_ticket_add(args):
+    def fn(doc):
+        need_key(args.key)
+        if args.state:
+            need_state(args.state)
+        aliases = [a.strip() for a in (args.alias or []) if a.strip()]
+        w = find_ws(doc, args.ws)
+        if w is None:
+            raise SystemExit("no workstream %r (ws add it first)" % args.ws)
+        ow, t = find_ticket(doc, args.key)
+        verb = "updated"
+        if t is None:
+            if not args.title:
+                raise SystemExit("ticket add: --title is required for a new ticket")
+            t = {"key": args.key, "title": args.title, "state": "queued", "aliases": [], "sessions": []}
+            names_free(doc, [args.key] + aliases)
+            w["tickets"].append(t)
+            verb = "added"
+        else:
+            if ow is not w:
+                raise SystemExit("ticket %s already lives in workstream %s (use ticket set --ws to move it)"
+                                 % (t["key"], ow["key"]))
+            names_free(doc, aliases, mine=t)
+        if args.title:
+            t["title"] = args.title
+        if args.state:
+            t["state"] = args.state
+        for a in aliases:
+            uniq_add(t["aliases"], a)
+        for s in args.session or []:
+            uniq_add(t["sessions"], need_session(s))
+        return "%s ticket %s in %s" % (verb, t["key"], w["key"])
+    ws_mutate(args, fn)
+
+
+def _need_ticket(doc, key):
+    w, t = find_ticket(doc, key)
+    if t is None:
+        raise SystemExit("no ticket %r" % key)
+    return w, t
+
+
+def cmd_ticket_set(args):
+    def fn(doc):
+        w, t = _need_ticket(doc, args.key)
+        if args.state:
+            need_state(args.state)
+        if args.ws:
+            nw = find_ws(doc, args.ws)
+            if nw is None:
+                raise SystemExit("no workstream %r" % args.ws)
+            if nw is not w:
+                w["tickets"].remove(t)
+                nw["tickets"].append(t)
+        if args.title:
+            t["title"] = args.title
+        if args.state:
+            t["state"] = args.state
+        return "set ticket %s" % t["key"]
+    ws_mutate(args, fn)
+
+
+def cmd_ticket_alias(args):
+    def fn(doc):
+        _, t = _need_ticket(doc, args.key)
+        alias = args.alias.strip()
+        if not alias:
+            raise SystemExit("empty alias")
+        if args.rm:
+            t["aliases"] = [a for a in t["aliases"] if norm_key(a) != norm_key(alias)]
+            return "removed alias %s from %s" % (alias, t["key"])
+        names_free(doc, [alias], mine=t)
+        uniq_add(t["aliases"], alias)
+        return "alias %s -> %s" % (alias, t["key"])
+    ws_mutate(args, fn)
+
+
+def cmd_ticket_own(args):
+    def fn(doc):
+        _, t = _need_ticket(doc, args.key)
+        need_session(args.owner)
+        if args.rm:
+            t["sessions"] = [s for s in t["sessions"] if s != args.owner]
+            return "%s no longer owns %s" % (args.owner, t["key"])
+        uniq_add(t["sessions"], args.owner)
+        return "%s owns %s" % (args.owner, t["key"])
+    ws_mutate(args, fn)
+
+
+def cmd_ticket_rm(args):
+    def fn(doc):
+        w, t = find_ticket(doc, args.key)
+        if t is None:
+            return "removed 0"
+        w["tickets"].remove(t)
+        return "removed ticket %s" % t["key"]
+    ws_mutate(args, fn)
+
+
+# ---------- D1b: `gh pr list` discovery (cached per repo, at most once per 10 minutes) ----------
+
+def list_ttl():
+    return float(os.environ.get("CPZED_DELIVERABLES_LIST_TTL", "600"))
+
+
+def discover(repos, now, deadline):
+    """-> ({repo: [ {number,title,headRefName,state} ]}, {repo: error}, [fetched_at ...]).
+    A failed fetch falls back to the cached list (if any) and reports the error."""
+    d = ddir()
+    cache_path = os.path.join(d, ".cache.json")
+    cache = read_json(cache_path, {})
+    lists = cache.get("lists") if isinstance(cache.get("lists"), dict) else {}
+    out, errors, stamps, fetched = {}, {}, [], {}
+    for repo in repos:
+        e = lists.get(repo)
+        if e and now - e.get("fetched_at", 0) < list_ttl():
+            out[repo] = e["prs"]
+            stamps.append(e["fetched_at"])
+            continue
+        try:
+            rc, o, err = run_gh(["gh", "pr", "list", "--repo", repo, "--state", "all", "--limit", "100",
+                                 "--json", "number,title,headRefName,state"], deadline)
+            data = json.loads(o)
+            if rc != 0 or not isinstance(data, list):
+                raise ValueError("rc=%s %s" % (rc, (err or o).strip()[:200]))
+        except (RuntimeError, ValueError, OSError) as ex:
+            errors[repo] = "gh pr list failed: %s" % ex
+            if e:
+                out[repo] = e["prs"]
+                stamps.append(e["fetched_at"])
+            else:
+                out[repo] = []
+            continue
+        ts = time.time()
+        prs = [{"number": p["number"], "title": p.get("title") or "", "headRefName": p.get("headRefName"),
+                "state": p.get("state")} for p in data if isinstance(p, dict) and isinstance(p.get("number"), int)]
+        fetched[repo] = {"fetched_at": ts, "prs": prs}
+        out[repo] = prs
+        stamps.append(ts)
+    if fetched:
+        with locked(os.path.join(d, ".cache.lock")):
+            disk = read_json(cache_path, {"version": 1, "refs": {}, "meta": {}})
+            disk.setdefault("lists", {}).update(fetched)
+            write_atomic(cache_path, disk)
+    return out, errors, stamps
+
+
+# ---------- D1b: tree ----------
+
+def pr_installed(item):
+    steps = item.get("steps") or []
+    return bool(steps) and steps[-1].get("state") == "done"
+
+
+def rollup(done, total, state):
+    """(progress, mismatch_reason|None): the manager's `state` is shown next to the derived progress,
+    never overwritten; a disagreement is flagged."""
+    complete = total > 0 and done == total
+    reason = None
+    if state == "done" and not complete and total:
+        reason = "state done but %d/%d delivered" % (done, total)
+    elif state != "done" and complete:
+        reason = "state %s but %d/%d delivered" % (state, done, total)
+    return {"done": done, "total": total}, reason
+
+
+def cmd_tree(args):
+    project = project_name(args)
+    if not args.all and not args.session:
+        raise SystemExit("tree needs --session ID (repeatable) and/or --all")
+    doc = load_ws(project)
+    now = time.time()
+    dl = Deadline(budget())
+    mans = all_manifests()
+    scope = []
+    for s in args.session or []:
+        n = resolve_session(s)
+        if n not in scope:
+            scope.append(n)
+
+    lists, errors, stamps = discover(list(doc["repos"]), now, dl)
+    cand = {}      # (repo, n) -> title known before any GraphQL fetch
+    head_map = {}  # (repo, branch) -> newest PR number
+    for repo, prs in lists.items():
+        for p in sorted(prs, key=lambda p: p["number"]):
+            cand[(repo, p["number"])] = p.get("title") or ""
+            if p.get("headRefName"):
+                head_map[(repo, p["headRefName"])] = p["number"]
+    ledger_path = os.environ.get("CPZED_LEDGER") or os.path.join(home(), "code", "cpzed-sandbox", "merge-ledger.json")
+    for e in (read_json(ledger_path, {}) or {}).get("prs", []):
+        if isinstance(e, dict) and isinstance(e.get("pr"), int):
+            cand.setdefault((default_repo(), e["pr"]), "")
+    owners = {}    # (repo, n) -> {session}
+    for m in mans:
+        for i in m["items"]:
+            try:
+                if i.get("kind") == "pr":
+                    k = split_pr(i["ref"])
+                    k = (k[0], k[1])
+                    if not cand.get(k):
+                        cand[k] = i.get("title") or cand.get(k, "")
+                    owners.setdefault(k, set()).add(m["session"])
+                elif i.get("kind") == "branch":
+                    repo, b = split_branch(i["ref"])
+                    n = head_map.get((repo, b))
+                    if n:
+                        owners.setdefault((repo, n), set()).add(m["session"])
+            except (KeyError, ValueError, AttributeError):
+                continue
+
+    def order(names):
+        names = set(names)
+        first = [s for s in scope if s in names]
+        return first + sorted(names - set(first))
+
+    amap = {}
+    for w in doc["workstreams"]:
+        for t in w["tickets"]:
+            amap.setdefault(norm_key(t["key"]), (w, t))
+    for w in doc["workstreams"]:
+        for t in w["tickets"]:
+            for a in t["aliases"]:
+                amap.setdefault(norm_key(a), (w, t))
+
+    titles = dict(cand)
+    ledger_cache = {}
+
+    def led_for(k):
+        if k[0] != default_repo():
+            return None
+        if k[1] not in ledger_cache:
+            ledger_cache[k[1]] = ledger_entry(k[1])
+        return ledger_cache[k[1]]
+
+    def resolve(k):
+        """-> (ticket|None, key_text|None, source|None): alias-aware; falls back through the candidates."""
+        c = ticket_candidates(led_for(k), titles.get(k))
+        for raw, src in c:
+            hit = amap.get(norm_key(raw))
+            if hit:
+                return hit[1], raw, src
+        return None, (c[0][0] if c else None), (c[0][1] if c else None)
+
+    mine = {k for k, ss in owners.items() if ss & set(scope)}
+    if args.all:
+        in_pr = set(cand)
+        in_tickets = None
+    else:
+        need_title = {k for k in mine if not titles.get(k)}
+        if need_title:  # own PRs nobody listed: one fetch to learn their title (never forced)
+            want = {}
+            for repo, n in need_title:
+                want.setdefault(repo, set()).add(n)
+            r0, e0 = load_refs(want, {}, False, now, dl)
+            errors.update(e0)
+            for repo, n in need_title:
+                rec = (r0.get(pr_key(repo, n)) or {}).get("rec")
+                if rec:
+                    titles[(repo, n)] = rec["title"]
+        in_tickets = {id(t) for w in doc["workstreams"] for t in w["tickets"]
+                      if set(t["sessions"]) & set(scope)}
+        for k in mine:
+            t, _, _ = resolve(k)
+            if t:
+                in_tickets.add(id(t))
+        in_pr = set(mine)
+        for k in cand:
+            t, _, _ = resolve(k)
+            if t and id(t) in in_tickets:
+                in_pr.add(k)
+
+    want = {}
+    for repo, n in in_pr:
+        want.setdefault(repo, set()).add(n)
+    refs, ferrors = load_refs(want, {}, bool(args.refresh), now, dl)
+    errors.update(ferrors)
+
+    items = {}
+    as_of = [now]
+    as_of += stamps
+    for k in sorted(in_pr):
+        repo, n = k
+        e = refs.get(pr_key(repo, n))
+        rec = e.get("rec") if e else None
+        err = errors.get(repo)
+        if e:
+            as_of.append(e["fetched_at"])
+        if not rec and not err and e:
+            err = "PR not found"
+        if not e and not err:
+            err = "no data"
+        ref = "%s#%d" % k
+        item = pr_item(ref, rec, False, [], err, title=titles.get(k))
+        if rec:
+            titles[k] = rec["title"]
+        t, raw, src = resolve(k)
+        item["ticket"] = t["key"] if t else raw
+        if src:
+            item["ticket_source"] = src
+        else:
+            item.pop("ticket_source", None)
+        item["owners"] = order(owners.get(k, ()))
+        item["auto"] = not item["owners"]
+        if item.get("state") == "blocked" and rec and rec.get("state") == "CLOSED":
+            item["counted"] = False
+        items[k] = (item, t)
+
+    by_ticket = {}
+    unfiled = []
+    for k in sorted(items):
+        item, t = items[k]
+        if t is None:
+            unfiled.append(item)
+        else:
+            by_ticket.setdefault(id(t), []).append(item)
+
+    out_ws = []
+    for w in doc["workstreams"]:
+        tix = []
+        for t in w["tickets"]:
+            if in_tickets is not None and id(t) not in in_tickets:
+                continue
+            prs = by_ticket.get(id(t), [])
+            counted = [p for p in prs if p.get("counted", True)]
+            if counted:
+                done, total = sum(1 for p in counted if pr_installed(p)), len(counted)
+            else:
+                done, total = (1 if t.get("state") == "done" else 0), 1
+            prog, reason = rollup(done, total, t.get("state", "queued"))
+            own = set(t["sessions"])
+            for p in prs:
+                own |= set(p["owners"])
+            row = {"key": t["key"], "title": t.get("title", ""), "state": t.get("state", "queued"),
+                   "aliases": list(t["aliases"]), "owners": order(own), "progress": prog,
+                   "mismatch": bool(reason), "prs": prs}
+            if reason:
+                row["mismatch_reason"] = reason
+            tix.append(row)
+        if in_tickets is not None and not tix:
+            continue
+        done = sum(1 for r in tix if r["progress"]["total"] and r["progress"]["done"] == r["progress"]["total"])
+        partial = in_tickets is not None and len(tix) != len(w["tickets"])
+        prog, reason = rollup(done, len(tix), w.get("state", "queued"))
+        row = {"key": w["key"], "title": w.get("title", ""), "group": w.get("group") or "",
+               "state": w.get("state", "queued"), "doc": w.get("doc") or "", "progress": prog,
+               "mismatch": bool(reason) and not partial, "partial": partial, "tickets": tix}
+        if reason and not partial:
+            row["mismatch_reason"] = reason
+        out_ws.append(row)
+
+    out = {"version": VERSION, "kind": "tree", "project": project, "as_of": iso(min(as_of)),
+           "stale": bool(errors), "scope": {"sessions": scope, "all": bool(args.all)},
+           "workstreams": out_ws, "unfiled": unfiled}
+    if errors:
+        out["errors"] = errors
+    print(json.dumps(out, indent=2, sort_keys=True))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="cpzed-deliverables")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -642,6 +1175,73 @@ def main(argv=None):
     s.add_argument("--json", action="store_true")
     s.add_argument("--refresh", action="store_true")
     s.set_defaults(fn=cmd_status)
+    def proj(p):
+        p.add_argument("--project")
+
+    t = sub.add_parser("tree")
+    proj(t)
+    t.add_argument("--session", action="append")
+    t.add_argument("--all", action="store_true")
+    t.add_argument("--json", action="store_true")
+    t.add_argument("--refresh", action="store_true")
+    t.set_defaults(fn=cmd_tree)
+
+    w = sub.add_parser("ws").add_subparsers(dest="wcmd", required=True)
+    x = w.add_parser("add")
+    proj(x)
+    x.add_argument("key")
+    x.add_argument("--title")
+    x.add_argument("--group")
+    x.add_argument("--state")
+    x.add_argument("--doc")
+    x.set_defaults(fn=cmd_ws_add)
+    x = w.add_parser("rm")
+    proj(x)
+    x.add_argument("key")
+    x.add_argument("--force", action="store_true")
+    x.set_defaults(fn=cmd_ws_rm)
+    x = w.add_parser("list")
+    proj(x)
+    x.set_defaults(fn=cmd_ws_list)
+    x = w.add_parser("repos")
+    proj(x)
+    x.add_argument("repos", nargs="*")
+    x.set_defaults(fn=cmd_ws_repos)
+
+    k = sub.add_parser("ticket").add_subparsers(dest="tcmd", required=True)
+    x = k.add_parser("add")
+    proj(x)
+    x.add_argument("key")
+    x.add_argument("--ws", required=True)
+    x.add_argument("--title")
+    x.add_argument("--state")
+    x.add_argument("--alias", action="append")
+    x.add_argument("--session", action="append")
+    x.set_defaults(fn=cmd_ticket_add)
+    x = k.add_parser("set")
+    proj(x)
+    x.add_argument("key")
+    x.add_argument("--title")
+    x.add_argument("--state")
+    x.add_argument("--ws")
+    x.set_defaults(fn=cmd_ticket_set)
+    x = k.add_parser("alias")
+    proj(x)
+    x.add_argument("key")
+    x.add_argument("alias")
+    x.add_argument("--rm", action="store_true")
+    x.set_defaults(fn=cmd_ticket_alias)
+    x = k.add_parser("own")
+    proj(x)
+    x.add_argument("key")
+    x.add_argument("owner")
+    x.add_argument("--rm", action="store_true")
+    x.set_defaults(fn=cmd_ticket_own)
+    x = k.add_parser("rm")
+    proj(x)
+    x.add_argument("key")
+    x.set_defaults(fn=cmd_ticket_rm)
+
     args = ap.parse_args(argv)
     args.fn(args)
 
