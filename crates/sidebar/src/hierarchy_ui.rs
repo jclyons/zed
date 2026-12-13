@@ -1073,6 +1073,69 @@ impl Sidebar {
         self.begin_section_edit(group, SectionEditKind::New { then_move }, "", window, cx);
     }
 
+    /// CPZed (D2b): "Show in Deliverables" opens the Deliverables panel on this thread's
+    /// view (its own collector session and every descendant's). Not an edit, so it is
+    /// offered even when the hierarchy is read-only.
+    fn append_show_in_deliverables(
+        menu: ContextMenu,
+        sidebar: &WeakEntity<Sidebar>,
+        key: &RowKey,
+    ) -> ContextMenu {
+        let sidebar = sidebar.clone();
+        let key = key.clone();
+        menu.separator()
+            .entry("Show in Deliverables", None, move |window, cx| {
+                sidebar
+                    .update(cx, |sidebar, cx| {
+                        sidebar.show_in_deliverables(&key, window, cx)
+                    })
+                    .ok();
+            })
+    }
+
+    fn show_in_deliverables(&mut self, key: &RowKey, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self
+            .visible_row_titles()
+            .into_iter()
+            .find(|(candidate, _)| candidate == key)
+            .map(|(_, title)| title.to_string())
+            .unwrap_or_default();
+        let parents = self.hierarchy.store.read(cx).hierarchy().parents.clone();
+        let restore = agent_ui::terminal_restore_store::TerminalRestoreStore::try_global(cx);
+        // A CLOSED thread's own session is not included (ended sub-threads roll up only
+        // in the global view); its live children still are. Open terminals are exactly
+        // the ones the metadata store still lists.
+        let live: HashSet<RowKey> =
+            agent_ui::terminal_thread_metadata_store::TerminalThreadMetadataStore::try_global(cx)
+                .map(|store| {
+                    store
+                        .read(cx)
+                        .entries()
+                        .map(|terminal| terminal_key(terminal.terminal_id))
+                        .collect()
+                })
+                .unwrap_or_default();
+        // A row's collector session is the target of its saved `claude attach <id>`;
+        // plain terminals and agent threads have none and are skipped.
+        let sessions = cpzed_deliverables::session_ids(&parents, key, |row| match row {
+            RowKey::Terminal(id) if live.contains(row) => restore
+                .as_ref()
+                .and_then(|store| store.read(cx).state(id).init_command)
+                .and_then(|command| {
+                    agent_ui::terminal_restore::attach_target(&command).map(str::to_owned)
+                }),
+            RowKey::Terminal(_) | RowKey::Thread(_) => None,
+        });
+        let Some(workspace) = self
+            .multi_workspace
+            .upgrade()
+            .map(|multi| multi.read(cx).workspace().clone())
+        else {
+            return;
+        };
+        cpzed_deliverables::show_thread(&workspace, title, sessions, window, cx);
+    }
+
     /// Append the hierarchy block to a row's context menu.
     pub(crate) fn append_row_menu(
         menu: ContextMenu,
@@ -1084,7 +1147,7 @@ impl Sidebar {
             .read_with(cx, |sidebar, cx| sidebar.row_menu_items(key, cx))
             .unwrap_or_default();
         if items.is_empty() {
-            return menu;
+            return Self::append_show_in_deliverables(menu, sidebar, key);
         }
         let mut menu = menu.separator();
         for item in items {
@@ -1156,7 +1219,7 @@ impl Sidebar {
                 ),
             };
         }
-        menu
+        Self::append_show_in_deliverables(menu, sidebar, key)
     }
 
     /// Append "New Section…" to a project header's menu.

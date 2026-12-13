@@ -3916,6 +3916,7 @@ name = "cpzed_deliverables"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "cpzed_hierarchy",
  "futures 0.3.34",
  "gpui",
  "log",
@@ -16706,6 +16707,7 @@ dependencies = [
  "chrono",
  "client",
  "clock",
+ "cpzed_deliverables",
  "cpzed_hierarchy",
  "db",
  "editor",

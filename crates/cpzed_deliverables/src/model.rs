@@ -219,6 +219,19 @@ impl std::fmt::Display for ParseError {
 }
 
 impl Tree {
+    /// A tree with nothing in it (a thread with no collector sessions).
+    pub fn empty() -> Self {
+        Self {
+            version: SUPPORTED_VERSION,
+            project: String::new(),
+            as_of: String::new(),
+            stale: false,
+            install_tracking: true,
+            workstreams: Vec::new(),
+            unfiled: Vec::new(),
+        }
+    }
+
     pub fn parse(text: &str) -> Result<Self, ParseError> {
         // Version first, so an old/new schema reports a version error instead of
         // whatever field happens to differ.
