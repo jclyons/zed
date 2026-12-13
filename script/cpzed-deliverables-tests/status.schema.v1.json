@@ -38,6 +38,8 @@
         "shared_with": {"type": "array", "items": {"type": "string"}},
         "error": {"type": ["string", "null"]},
         "detail": {"type": "string"},
+        "ticket": {"type": ["string", "null"]},
+        "ticket_source": {"type": "string", "enum": ["manifest", "ledger", "title"]},
         "ledger": {"type": "object"}
       }
     }

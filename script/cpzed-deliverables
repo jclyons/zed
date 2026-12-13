@@ -426,6 +426,19 @@ def finish_state(done, total, steps, blocked=False):
     return "active" if done else "todo"
 
 
+TICKET_RE = re.compile(r"^([A-Z][A-Z0-9]*-[A-Za-z0-9-]+):")
+
+
+def ticket_for(led, title):
+    """(ticket, ticket_source): merge-ledger `ticket` first, else the PR-title key, else (None, None)."""
+    if led and led.get("ticket"):
+        return led["ticket"], "ledger"
+    m = TICKET_RE.match(title or "")
+    if m:
+        return m.group(1), "title"
+    return None, None
+
+
 def pr_item(kind_ref, rec, auto, shared, error, entry_ref=None, title=None):
     item = {"kind": "pr", "ref": kind_ref, "title": title or "", "auto": auto, "url": None,
             "progress": {"done": 0, "total": 6}, "state": "unknown", "steps": [],
@@ -439,6 +452,9 @@ def pr_item(kind_ref, rec, auto, shared, error, entry_ref=None, title=None):
                  "progress": {"done": done, "total": len(steps)}})
     blocked = bool(led and led.get("hold")) or rec["state"] == "CLOSED"
     item["state"] = finish_state(done, len(steps), steps, blocked)
+    item["ticket"], src = ticket_for(led, item["title"])
+    if src:
+        item["ticket_source"] = src
     if led:
         item["ledger"] = {k: led.get(k) for k in ("reviewer", "tester", "hold", "user_approved", "sha")
                           if k in led}
@@ -446,12 +462,66 @@ def pr_item(kind_ref, rec, auto, shared, error, entry_ref=None, title=None):
     return item
 
 
-def cmd_status(args):
-    name = resolve_session(args.session)
-    manifest = load_manifest(name)
+def load_refs(want_pr, want_br, force=False, now=None):
+    """Cache + fetch layer, callable without a session (D1b's `tree` reuses it).
+
+    want_pr: {repo: {numbers}}, want_br: {repo: {branches}}. Returns (refs, errors): refs is the ref-keyed
+    cache ({pr_key|br_key: {"fetched_at", "rec"}}), errors maps repo -> message for failed fetches."""
     d = ddir()
     cache_path = os.path.join(d, ".cache.json")
     cache_lock = os.path.join(d, ".cache.lock")
+    now = time.time() if now is None else now
+    cache = read_json(cache_path, {"version": 1, "refs": {}, "meta": {}})
+    refs = cache.setdefault("refs", {})
+    meta = cache.setdefault("meta", {})
+    if force and now - meta.get("last_forced", 0) < FORCE_FLOOR_S:
+        force = False
+    if force:
+        meta["last_forced"] = now
+
+    t = ttl()
+
+    def fresh(key):
+        e = refs.get(key)
+        if not e:
+            return False
+        if frozen(e):
+            return True
+        return (not force) and now - e.get("fetched_at", 0) < t
+
+    errors = {}  # repo -> message
+    dl = Deadline(budget())
+    fetched_any = False
+    for repo in sorted(set(want_pr) | set(want_br)):
+        need_n = sorted(n for n in want_pr.get(repo, ()) if not fresh(pr_key(repo, n)))
+        need_b = sorted(b for b in want_br.get(repo, ()) if not fresh(br_key(repo, b)))
+        if not need_n and not need_b:
+            continue
+        try:
+            prs, brs = fetch_repo(repo, need_n, need_b, dl)
+        except (RuntimeError, OSError) as e:
+            errors[repo] = str(e)
+            continue
+        fetched_any = True
+        ts = time.time()
+        for n, rec in prs.items():
+            refs[pr_key(repo, n)] = {"fetched_at": ts, "rec": rec}
+        for b, rec in brs.items():
+            refs[br_key(repo, b)] = {"fetched_at": ts, "rec": rec}
+    if fetched_any or force:
+        with locked(cache_lock):
+            disk = read_json(cache_path, {"version": 1, "refs": {}, "meta": {}})
+            disk.setdefault("refs", {}).update({k: v for k, v in refs.items()
+                                                if v.get("fetched_at", 0) >= now or k not in disk["refs"]})
+            disk.setdefault("meta", {}).update(meta)
+            write_atomic(cache_path, disk)
+
+    return refs, errors
+
+
+def cmd_status(args):
+    name = resolve_session(args.session)
+    manifest = load_manifest(name)
     now = time.time()
     mans = all_manifests()
 
@@ -474,51 +544,8 @@ def cmd_status(args):
             repo, b = split_branch(i["ref"])
             mine_br.setdefault(repo, set()).add(b)
 
-    cache = read_json(cache_path, {"version": 1, "refs": {}, "meta": {}})
-    refs = cache.setdefault("refs", {})
-    meta = cache.setdefault("meta", {})
     force = bool(args.refresh)
-    if force and now - meta.get("last_forced", 0) < FORCE_FLOOR_S:
-        force = False
-    if force:
-        meta["last_forced"] = now
-
-    t = ttl()
-
-    def fresh(key):
-        e = refs.get(key)
-        if not e:
-            return False
-        if frozen(e):
-            return True
-        return (not force) and now - e.get("fetched_at", 0) < t
-
-    errors = {}  # repo -> message
-    dl = Deadline(budget())
-    fetched_any = False
-    for repo in sorted(set(mine_pr) | set(mine_br)):
-        need_n = sorted(n for n in mine_pr.get(repo, ()) if not fresh(pr_key(repo, n)))
-        need_b = sorted(b for b in mine_br.get(repo, ()) if not fresh(br_key(repo, b)))
-        if not need_n and not need_b:
-            continue
-        try:
-            prs, brs = fetch_repo(repo, need_n, need_b, dl)
-        except (RuntimeError, OSError) as e:
-            errors[repo] = str(e)
-            continue
-        fetched_any = True
-        ts = time.time()
-        for n, rec in prs.items():
-            refs[pr_key(repo, n)] = {"fetched_at": ts, "rec": rec}
-        for b, rec in brs.items():
-            refs[br_key(repo, b)] = {"fetched_at": ts, "rec": rec}
-    if fetched_any or force:
-        with locked(cache_lock):
-            disk = read_json(cache_path, {"version": 1, "refs": {}, "meta": {}})
-            disk.setdefault("refs", {}).update({k: v for k, v in refs.items()
-                                                if v.get("fetched_at", 0) >= now or k not in disk["refs"]})
-            disk.setdefault("meta", {}).update(meta)
-            write_atomic(cache_path, disk)
+    refs, errors = load_refs(mine_pr, mine_br, force, now)
 
     # derived PR numbers per manifest, to compute shared_with
     def pr_set(m):
