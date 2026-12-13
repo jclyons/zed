@@ -6,6 +6,7 @@ mod model;
 mod panel;
 mod rows;
 mod runner;
+mod store;
 mod style;
 
 pub use panel::DeliverablesPanel;

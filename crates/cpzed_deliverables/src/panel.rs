@@ -2,13 +2,12 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Instant;
 
-use futures::future::BoxFuture;
 use gpui::{
     Action, App, AsyncWindowContext, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement, Pixels, Render, SharedString,
-    StatefulInteractiveElement as _, Styled, Task, WeakEntity, Window, actions, div, px,
+    StatefulInteractiveElement as _, Styled, Subscription, Task, WeakEntity, Window, actions, div,
+    px,
 };
 use theme::ActiveTheme as _;
 use ui::{
@@ -18,12 +17,9 @@ use ui::{
 use workspace::Workspace;
 use workspace::dock::{DockPosition, Panel, PanelEvent};
 
-use crate::model::{NodeState, ParseError, Progress, StepState, Tree};
+use crate::model::{NodeState, Progress, StepState};
 use crate::rows::{self, Row, UNFILED_KEY};
-use crate::runner::{
-    AUTO_REFRESH, OUTPUT_CAP, ProviderSpec, RUN_TIMEOUT, RefreshGate, RunError, Trigger,
-    run_provider,
-};
+use crate::store::{Data, DeliverablesStore};
 use crate::style;
 
 actions!(
@@ -35,33 +31,18 @@ actions!(
 );
 
 const PANEL_KEY: &str = "DeliverablesPanel";
-const PROJECT: &str = "cpzed";
-
-/// Produces the collector's output (the real one runs a subprocess; tests count calls).
-/// Monotonic clock for the refresh gate (a fake in tests, so the floor is testable).
-type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
-
-type Provider = Arc<dyn Fn() -> BoxFuture<'static, Result<String, RunError>> + Send + Sync>;
-
-enum Data {
-    Loading,
-    Ready(Tree),
-    Failed(String),
-}
 
 pub struct DeliverablesPanel {
     focus_handle: FocusHandle,
-    provider: Provider,
-    clock: Clock,
-    gate: RefreshGate,
-    data: Data,
-    /// The last refresh failed but an older tree is still shown.
-    refresh_failed: Option<String>,
+    store: Entity<DeliverablesStore>,
     expanded: HashSet<String>,
     position: DockPosition,
-    run: Option<Task<()>>,
-    ticker: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
 }
+
+/// Dock ordering key. Docks assert (debug builds) that two panels in one dock
+/// never share a value; 0-3, 5-7 and 200 are taken by Zed's own panels.
+pub const ACTIVATION_PRIORITY: u32 = 40;
 
 impl DeliverablesPanel {
     pub async fn load(
@@ -72,89 +53,37 @@ impl DeliverablesPanel {
             workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
                 workspace.toggle_panel_focus::<DeliverablesPanel>(window, cx);
             });
-            let panel = cx.new(|cx| {
-                Self::new(
-                    Self::collector_provider(),
-                    Arc::new(Instant::now),
-                    window,
-                    cx,
-                )
-            });
-            panel
+            let store = DeliverablesStore::global(cx);
+            cx.new(|cx| Self::new(store, window, cx))
         })
     }
 
-    fn collector_provider() -> Provider {
-        let spec = ProviderSpec::collector(PROJECT);
-        Arc::new(move || {
-            let spec = spec.clone();
-            Box::pin(async move { run_provider(&spec, RUN_TIMEOUT, OUTPUT_CAP).await })
-        })
-    }
-
-    fn new(provider: Provider, clock: Clock, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(store: Entity<DeliverablesStore>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let id = cx.entity_id();
+        let subscriptions = vec![
+            cx.observe(&store, |_, _, cx| cx.notify()),
+            // A closed panel must not keep the store polling.
+            cx.on_release({
+                let store = store.clone();
+                move |_, cx| {
+                    store.update(cx, |store, cx| store.set_panel_visible(id, false, cx));
+                }
+            }),
+        ];
         Self {
             focus_handle: cx.focus_handle(),
-            provider,
-            clock,
-            gate: RefreshGate::default(),
-            data: Data::Loading,
-            refresh_failed: None,
+            store,
             expanded: HashSet::new(),
             position: DockPosition::Right,
-            run: None,
-            ticker: None,
+            _subscriptions: subscriptions,
         }
     }
 
-    /// The panel became visible or hidden. Hidden: no ticker, no new runs.
+    /// The panel became visible or hidden (reported to the shared store).
     fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
-        self.gate.set_visible(visible);
-        if !visible {
-            self.ticker = None;
-            return;
-        }
-        self.start_run(Trigger::Shown, cx);
-        self.ticker = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(AUTO_REFRESH).await;
-                if this
-                    .update(cx, |this, cx| this.start_run(Trigger::Tick, cx))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        }));
-    }
-
-    fn start_run(&mut self, trigger: Trigger, cx: &mut Context<Self>) {
-        if !self.gate.try_start(trigger, (self.clock)()) {
-            return;
-        }
-        let future = (self.provider)();
-        self.run = Some(cx.spawn(async move |this, cx| {
-            let result = match future.await {
-                Ok(text) => Tree::parse(&text).map_err(|error: ParseError| error.to_string()),
-                Err(error) => Err(error.to_string()),
-            };
-            this.update(cx, |this, cx| {
-                this.gate.finish();
-                match result {
-                    Ok(tree) => {
-                        this.data = Data::Ready(tree);
-                        this.refresh_failed = None;
-                    }
-                    Err(why) => match this.data {
-                        Data::Ready(_) => this.refresh_failed = Some(why),
-                        _ => this.data = Data::Failed(why),
-                    },
-                }
-                cx.notify();
-            })
-            .ok();
-        }));
-        cx.notify();
+        let id = cx.entity_id();
+        self.store
+            .update(cx, |store, cx| store.set_panel_visible(id, visible, cx));
     }
 
     fn toggle(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -164,17 +93,18 @@ impl DeliverablesPanel {
         cx.notify();
     }
 
-    fn rows(&self) -> Vec<Row> {
-        match &self.data {
+    fn rows(&self, cx: &App) -> Vec<Row> {
+        match &self.store.read(cx).data {
             Data::Loading => vec![],
             Data::Failed(why) => vec![Row::Error { text: why.clone() }],
             Data::Ready(tree) => rows::flatten(tree, &self.expanded),
         }
     }
 
-    fn notes(&self) -> rows::HeaderNotes {
-        match &self.data {
-            Data::Ready(tree) => rows::header_notes(tree, self.refresh_failed.is_some()),
+    fn notes(&self, cx: &App) -> rows::HeaderNotes {
+        let store = self.store.read(cx);
+        match &store.data {
+            Data::Ready(tree) => rows::header_notes(tree, store.refresh_failed.is_some()),
             _ => rows::HeaderNotes::default(),
         }
     }
@@ -236,7 +166,7 @@ impl Panel for DeliverablesPanel {
     }
 
     fn activation_priority(&self) -> u32 {
-        7
+        ACTIVATION_PRIORITY
     }
 }
 
@@ -472,11 +402,13 @@ impl Render for DeliverablesPanel {
         let theme = cx.theme().clone();
         let colors = theme.colors();
         let status = theme.status();
-        let notes = self.notes();
-        let rows = self.rows();
-        let loading = matches!(self.data, Data::Loading);
-        let refresh_failed = self.refresh_failed.clone();
-        let running = self.gate.is_running();
+        self.store.update(cx, |store, _| store.mark_rendered());
+        let notes = self.notes(cx);
+        let rows = self.rows(cx);
+        let store = self.store.read(cx);
+        let loading = matches!(store.data, Data::Loading);
+        let refresh_failed = store.refresh_failed.clone();
+        let running = store.is_running();
 
         let rendered: Vec<_> = rows
             .into_iter()
@@ -514,9 +446,9 @@ impl Render for DeliverablesPanel {
                             .icon_size(IconSize::Small)
                             .disabled(running)
                             .tooltip(Tooltip::text("Refresh"))
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.start_run(Trigger::Manual, cx)),
-                            ),
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.store.update(cx, |store, cx| store.refresh(cx))
+                            })),
                     ),
             )
             .when_some(refresh_failed, |this, why| {
@@ -550,9 +482,11 @@ impl Render for DeliverablesPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runner::RunError;
+    use crate::store::{Clock, Provider};
     use gpui::TestAppContext;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     const FIXTURE: &str = include_str!("../tests/fixtures/tree_v2.json");
 
@@ -566,97 +500,157 @@ mod tests {
         }
 
         /// Moves both the fake monotonic clock and gpui's test timers.
-        fn advance(&self, cx: &mut gpui::VisualTestContext, secs: u64) {
+        fn advance(&self, cx: &TestAppContext, secs: u64) {
             *self.1.lock().unwrap() += Duration::from_secs(secs);
             cx.executor().advance_clock(Duration::from_secs(secs));
+            cx.run_until_parked();
         }
     }
 
-    fn init_theme(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            let store = settings::SettingsStore::test(cx);
-            cx.set_global(store);
-            theme_settings::init(theme::LoadThemes::JustBase, cx);
-        });
-    }
-
-    /// A provider that counts its invocations and returns `reply` (no subprocess,
-    /// no home directory, nothing real touched).
-    fn counting(reply: Result<&'static str, RunError>) -> (Provider, Arc<AtomicUsize>) {
+    /// Installs the global store with a counting fake provider (no subprocess, no
+    /// home directory, nothing real touched).
+    fn setup(
+        cx: &mut TestAppContext,
+        reply: impl Fn(usize) -> Result<String, RunError> + Send + Sync + 'static,
+    ) -> (Entity<DeliverablesStore>, Arc<AtomicUsize>, FakeClock) {
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = calls.clone();
         let provider: Provider = Arc::new(move || {
-            counter.fetch_add(1, Ordering::SeqCst);
-            let reply = reply.clone().map(str::to_string);
+            let n = counter.fetch_add(1, Ordering::SeqCst);
+            let reply = reply(n);
             Box::pin(async move { reply })
         });
-        (provider, calls)
+        let clock = FakeClock::new();
+        let store = cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            DeliverablesStore::install(provider, clock.0.clone(), cx)
+        });
+        (store, calls, clock)
+    }
+
+    fn fixture(_: usize) -> Result<String, RunError> {
+        Ok(FIXTURE.to_string())
     }
 
     #[gpui::test]
     async fn no_provider_runs_while_hidden_and_the_tree_renders_once_shown(
         cx: &mut TestAppContext,
     ) {
-        init_theme(cx);
-        let (provider, calls) = counting(Ok(FIXTURE));
-        let clock = FakeClock::new();
-        let (panel, cx) = cx.add_window_view(|window, cx| {
-            DeliverablesPanel::new(provider, clock.0.clone(), window, cx)
-        });
+        let (store, calls, clock) = setup(cx, fixture);
+        let (panel, cx) =
+            cx.add_window_view(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
         clock.advance(cx, 600);
-        cx.run_until_parked();
         assert_eq!(
             calls.load(Ordering::SeqCst),
             0,
             "hidden panel spawned the provider"
         );
-        assert!(panel.read_with(cx, |panel, _| panel.rows().is_empty()));
+        assert!(panel.read_with(cx, |panel, cx| panel.rows(cx).is_empty()));
 
         panel.update_in(cx, |panel, window, cx| panel.set_active(true, window, cx));
         cx.run_until_parked();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        let rows = panel.read_with(cx, |panel, _| panel.rows());
+        let rows = panel.read_with(cx, |panel, cx| panel.rows(cx));
         assert!(
             rows.iter()
                 .any(|row| matches!(row, Row::Node { title, .. } if title == "Deliverables pane"))
         );
-        let notes = panel.read_with(cx, |panel, _| panel.notes());
+        let notes = panel.read_with(cx, |panel, cx| panel.notes(cx));
         assert!(notes.install_not_tracked && notes.stale);
     }
 
     #[gpui::test]
-    async fn it_refreshes_every_sixty_seconds_only_while_visible(cx: &mut TestAppContext) {
-        init_theme(cx);
-        let (provider, calls) = counting(Ok(FIXTURE));
-        let clock = FakeClock::new();
-        let (panel, cx) = cx.add_window_view(|window, cx| {
-            DeliverablesPanel::new(provider, clock.0.clone(), window, cx)
-        });
+    async fn a_drawn_panel_refreshes_every_sixty_seconds_until_hidden(cx: &mut TestAppContext) {
+        let (store, calls, clock) = setup(cx, fixture);
+        let (panel, cx) =
+            cx.add_window_view(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
         panel.update_in(cx, |panel, window, cx| panel.set_active(true, window, cx));
         cx.run_until_parked();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         clock.advance(cx, 61);
-        cx.run_until_parked();
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "drawn panel stopped refreshing"
+        );
 
         panel.update_in(cx, |panel, window, cx| panel.set_active(false, window, cx));
         clock.advance(cx, 600);
-        cx.run_until_parked();
         assert_eq!(calls.load(Ordering::SeqCst), 2, "ticked while hidden");
     }
 
     #[gpui::test]
+    async fn many_panels_share_one_store_one_run_and_one_ticker(cx: &mut TestAppContext) {
+        let (store, calls, clock) = setup(cx, fixture);
+        let (a, cx_a) =
+            cx.add_window_view(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
+        let b =
+            cx_a.new_window_entity(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
+        a.update_in(cx_a, |panel, window, cx| panel.set_active(true, window, cx));
+        b.update_in(cx_a, |panel, window, cx| panel.set_active(true, window, cx));
+        cx_a.run_until_parked();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "two panels ran the provider twice"
+        );
+        clock.advance(cx_a, 61);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "two panels double-polled");
+
+        // One hides, one stays visible: polling continues. Both hide: it stops.
+        a.update_in(cx_a, |panel, window, cx| {
+            panel.set_active(false, window, cx)
+        });
+        clock.advance(cx_a, 61);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        b.update_in(cx_a, |panel, window, cx| {
+            panel.set_active(false, window, cx)
+        });
+        clock.advance(cx_a, 600);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[gpui::test]
+    async fn an_active_panel_that_never_draws_cannot_keep_polling(cx: &mut TestAppContext) {
+        // A panel of a background workspace stays `set_active` but is never drawn.
+        let (store, calls, clock) = setup(cx, fixture);
+        let id = gpui::EntityId::from(1u64);
+        store.update(cx, |store, cx| store.set_panel_visible(id, true, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the first fetch is allowed"
+        );
+        clock.advance(cx, 600);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "undrawn panel kept polling"
+        );
+        store.update(cx, |store, cx| store.set_panel_visible(id, false, cx));
+    }
+
+    #[test]
+    fn activation_priority_is_unused_by_zeds_own_panels() {
+        // project 1, terminal 2, git 3, collab 5, outline 6, debug 7, agent 0,
+        // test dock 200: a duplicate panics debug builds when both share a dock.
+        for taken in [0, 1, 2, 3, 5, 6, 7, 200] {
+            assert_ne!(ACTIVATION_PRIORITY, taken);
+        }
+    }
+
+    #[gpui::test]
     async fn garbage_and_old_version_output_is_an_error_row_not_a_panic(cx: &mut TestAppContext) {
-        init_theme(cx);
         for reply in ["not json at all", r#"{"version":1}"#, ""] {
-            let (provider, _) = counting(Ok(reply));
-            let clock = FakeClock::new();
-            let (panel, cx) = cx.add_window_view(|window, cx| {
-                DeliverablesPanel::new(provider, clock.0.clone(), window, cx)
-            });
+            let (store, _, _) = setup(cx, move |_| Ok(reply.to_string()));
+            let (panel, cx) =
+                cx.add_window_view(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
             panel.update_in(cx, |panel, window, cx| panel.set_active(true, window, cx));
             cx.run_until_parked();
-            let rows = panel.read_with(cx, |panel, _| panel.rows());
+            let rows = panel.read_with(cx, |panel, cx| panel.rows(cx));
             assert!(
                 matches!(rows.as_slice(), [Row::Error { text }] if !text.is_empty()),
                 "{reply:?}: {rows:?}"
@@ -666,28 +660,21 @@ mod tests {
 
     #[gpui::test]
     async fn a_failed_refresh_keeps_the_last_tree_and_says_stale(cx: &mut TestAppContext) {
-        init_theme(cx);
-        let clock = FakeClock::new();
-        let counter = Arc::new(AtomicUsize::new(0));
-        let provider: Provider = Arc::new(move || {
-            let n = counter.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async move {
-                if n == 0 {
-                    Ok(r#"{"version":2,"install_tracking":true,"workstreams":[{"id":"a","title":"A"}]}"#.to_string())
-                } else {
-                    Err(RunError::TimedOut)
-                }
-            })
+        let (store, _, clock) = setup(cx, |n| {
+            if n == 0 {
+                Ok(r#"{"version":2,"install_tracking":true,"workstreams":[{"id":"a","title":"A"}]}"#
+                    .to_string())
+            } else {
+                Err(RunError::TimedOut)
+            }
         });
-        let (panel, cx) = cx.add_window_view(|window, cx| {
-            DeliverablesPanel::new(provider, clock.0.clone(), window, cx)
-        });
+        let (panel, cx) =
+            cx.add_window_view(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
         panel.update_in(cx, |panel, window, cx| panel.set_active(true, window, cx));
         cx.run_until_parked();
-        assert!(!panel.read_with(cx, |panel, _| panel.notes().stale));
+        assert!(!panel.read_with(cx, |panel, cx| panel.notes(cx).stale));
         clock.advance(cx, 61);
-        cx.run_until_parked();
-        let (rows, notes) = panel.read_with(cx, |panel, _| (panel.rows(), panel.notes()));
+        let (rows, notes) = panel.read_with(cx, |panel, cx| (panel.rows(cx), panel.notes(cx)));
         assert!(notes.stale);
         assert!(matches!(rows.first(), Some(Row::Node { title, .. }) if title == "A"));
     }
