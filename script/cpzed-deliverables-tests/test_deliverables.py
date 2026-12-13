@@ -21,7 +21,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = os.environ.get("CPZED_DELIVERABLES_BIN") or os.path.join(HERE, "..", "cpzed-deliverables")
 SCHEMA = json.load(open(os.path.join(HERE, "status.schema.v1.json")))
-TREE_SCHEMA = json.load(open(os.path.join(HERE, "tree.schema.v1.json")))
+TREE_SCHEMA = json.load(open(os.path.join(HERE, "tree.schema.v2.json")))
 
 
 def validate(inst, schema, root=None, path="$"):
@@ -237,7 +237,8 @@ class Acceptance(Base):
     def test_7_merged_without_deployed_json_is_refetched(self):
         first, calls = self._merged_pair(0, write_deployed=False)
         self.assertEqual(len(calls), 2, calls)
-        self.assertEqual(first["items"][0]["steps"][-1]["state"], "todo")
+        # install not tracked (D1c stopgap): the last step is unknown, not todo
+        self.assertEqual(first["items"][0]["steps"][-1], {"label": "Installed ?", "state": "unknown"})
 
     def test_8_reserved_session_names_rejected(self):
         for bad in (".cache", "deployed", "cache", ".hidden"):
@@ -366,103 +367,236 @@ class WorkstreamsFile(Base):
     def ws(self, *args, **kw):
         return self.run_cli("ws", *args, **kw)
 
-    def tk(self, *args, **kw):
-        return self.run_cli("ticket", *args, **kw)
+    def rd(self):
+        with open(self.wpath()) as f:
+            return f.read()
+
+    def wpath(self):
+        return os.path.join(self.home, ".claude", "deliverables", "workstreams", "cpzed.json")
 
     def doc(self):
         return json.loads(self.ws("list").stdout)
 
     def seed(self):
-        self.ws("add", "CPZED-WINDDOWN", "--title", "Wind-down", "--group", "B Agent/thread API", "--state", "building")
-        self.tk("add", "CPZED-W1", "--ws", "CPZED-WINDDOWN", "--title", "Stop record",
-                "--alias", "CPZED-WINDDOWN W1", "--session", "cpzed-w1")
+        self.ws("add", "winddown", "--title", "Wind-down", "--group", "B Agent/thread API", "--state", "building")
+        self.run_cli("task", "add", "w1", "--ws", "winddown", "--title", "Stop record",
+                     "--key", "CPZED-W1", "--key", "CPZED-WINDDOWN W1", "--owner", "cpzed-w1")
 
-    def test_ws_and_ticket_commands_build_the_file(self):
+    def task(self, doc=None):
+        return (doc or self.doc())["workstreams"][0]["tasks"][0]
+
+    def test_verbs_build_a_v2_file(self):
         self.seed()
-        self.tk("own", "CPZED-W1", "cpzed-manager")
-        self.tk("own", "CPZED-W1", "cpzed-w1")  # idempotent
-        self.tk("alias", "CPZED-W1", "W1 old")
-        self.tk("set", "CPZED-W1", "--state", "done")
+        self.run_cli("own", "w1", "cpzed-manager")
+        self.run_cli("own", "w1", "cpzed-w1")  # idempotent
+        self.run_cli("key", "w1", "W1 old")
+        self.run_cli("set", "w1", "--state", "done")
+        self.run_cli("item", "add", "w1a", "--task", "w1", "--title", "first")
         d = self.doc()
         w = d["workstreams"][0]
-        self.assertEqual((w["key"], w["group"], w["state"]), ("CPZED-WINDDOWN", "B Agent/thread API", "building"))
-        t = w["tickets"][0]
-        self.assertEqual((t["state"], t["sessions"], t["aliases"]),
-                         ("done", ["cpzed-w1", "cpzed-manager"], ["CPZED-WINDDOWN W1", "W1 old"]))
-        self.assertEqual(d["version"], 1)
-        self.assertTrue(os.path.isfile(os.path.join(self.home, ".claude", "deliverables", "workstreams", "cpzed.json")))
-        self.tk("own", "CPZED-W1", "cpzed-manager", "--rm")
-        self.tk("alias", "CPZED-W1", "W1 old", "--rm")
-        t = self.doc()["workstreams"][0]["tickets"][0]
-        self.assertEqual((t["sessions"], t["aliases"]), (["cpzed-w1"], ["CPZED-WINDDOWN W1"]))
+        self.assertEqual((w["id"], w["group"], w["state"], w["link"], w["owners"]),
+                         ("winddown", "B Agent/thread API", "building", None, []))
+        t = w["tasks"][0]
+        self.assertEqual((t["state"], t["owners"], t["keys"], t["link"], t["deliverables"]),
+                         ("done", ["cpzed-w1", "cpzed-manager"], ["CPZED-W1", "CPZED-WINDDOWN W1", "W1 old"], None, []))
+        self.assertEqual(t["items"][0]["id"], "w1a")
+        self.assertEqual(d["version"], 2)
+        self.run_cli("own", "w1", "cpzed-manager", "--rm")
+        self.run_cli("key", "w1", "W1 old", "--rm")
+        t = self.task()
+        self.assertEqual((t["owners"], t["keys"]), (["cpzed-w1"], ["CPZED-W1", "CPZED-WINDDOWN W1"]))
 
     def test_add_is_an_upsert_and_never_duplicates(self):
         self.seed()
-        self.ws("add", "CPZED-WINDDOWN", "--state", "done")
-        self.tk("add", "CPZED-W1", "--ws", "CPZED-WINDDOWN", "--state", "review")
+        self.ws("add", "winddown", "--state", "done")
+        self.run_cli("task", "add", "w1", "--ws", "winddown", "--state", "review")
         d = self.doc()
         self.assertEqual(len(d["workstreams"]), 1)
-        self.assertEqual(len(d["workstreams"][0]["tickets"]), 1)
-        self.assertEqual((d["workstreams"][0]["state"], d["workstreams"][0]["tickets"][0]["state"]), ("done", "review"))
+        self.assertEqual(len(d["workstreams"][0]["tasks"]), 1)
+        self.assertEqual((d["workstreams"][0]["state"], self.task(d)["state"]), ("done", "review"))
         self.assertEqual(d["workstreams"][0]["title"], "Wind-down")
 
     def test_rejects_bad_input_and_writes_nothing(self):
         self.seed()
-        before = json.dumps(self.doc(), sort_keys=True)
-        self.ws("add", "CPZED-OTHER", "--title", "o")
+        self.ws("add", "other", "--title", "o")
+        before = self.rd()
         bad = [
-            ("ws", "add", "lowercase", "--title", "x"),
-            ("ws", "add", "CPZED-Z", "--title", "x", "--state", "wip"),
-            ("ws", "add", "CPZED-NEW"),  # new workstream needs a title
-            ("ticket", "add", "CPZED-T9", "--ws", "NOPE-1", "--title", "x"),
-            ("ticket", "add", "CPZED-T9", "--ws", "CPZED-OTHER", "--title", "x", "--alias", "CPZED-WINDDOWN W1"),
-            ("ticket", "add", "CPZED-W1", "--ws", "CPZED-OTHER", "--title", "x"),  # lives in another workstream
-            ("ticket", "alias", "CPZED-NOPE", "x"),
-            ("ticket", "set", "CPZED-NOPE", "--state", "done"),
-            ("ticket", "set", "CPZED-W1", "--state", "wip"),
-            ("ticket", "own", "CPZED-W1", "bad name"),
+            ("ws", "add", "Bad_Id", "--title", "x"),
+            ("ws", "add", "x" * 41, "--title", "x"),
+            ("ws", "add", "z", "--title", "x", "--state", "wip"),
+            ("ws", "add", "newws"),  # a new workstream needs a title
+            ("task", "add", "t9", "--ws", "nope", "--title", "x"),
+            ("task", "add", "t9", "--ws", "other", "--title", "x", "--key", "CPZED-W1"),  # key owned by w1
+            ("task", "add", "t9", "--ws", "other", "--title", "x", "--key", "cpzed-winddown  w1"),  # normalised clash
+            ("task", "add", "w1", "--ws", "other", "--title", "x"),  # lives in another workstream
+            ("task", "add", "other", "--ws", "winddown", "--title", "x"),  # id taken by a workstream
+            ("task", "add", "t9", "--ws", "other", "--title", "x", "--link", "epic:CPZED-1"),  # wrong kind for a task
+            ("task", "add", "t9", "--ws", "other", "--title", "x", "--link", "ticket:not a key"),
+            ("item", "add", "i9", "--task", "other", "--title", "x"),  # parent is a workstream
+            ("key", "nope", "k"), ("set", "nope", "--state", "done"), ("set", "w1", "--state", "wip"),
+            ("own", "w1", "bad name"), ("link", "w1", "ticket", "lower-1"), ("set", "w1", "--parent", "w1"),
+            ("deliverable", "add", "winddown", "7"),  # a workstream has no deliverables
         ]
         rcs = [self.run_cli(*a, check=False).returncode for a in bad]
         self.assertTrue(all(r != 0 for r in rcs), rcs)
-        after = self.doc()
-        # exactly one new workstream, the original untouched
-        self.assertEqual([w["key"] for w in after["workstreams"]], ["CPZED-WINDDOWN", "CPZED-OTHER"])
-        self.assertEqual(after["workstreams"][0], json.loads(before)["workstreams"][0])
+        self.assertEqual(self.rd(), before)  # nothing written by any refused verb
 
-    def test_alias_cannot_steal_another_tickets_key(self):
+    def test_duplicate_key_across_levels_writes_nothing(self):
         self.seed()
-        self.tk("add", "CPZED-W2", "--ws", "CPZED-WINDDOWN", "--title", "w2")
-        p = self.tk("alias", "CPZED-W2", "cpzed-w1", check=False)  # case-insensitive clash with W1's key
-        self.assertNotEqual(p.returncode, 0)
-        self.assertEqual(self.doc()["workstreams"][0]["tickets"][1]["aliases"], [])
+        self.run_cli("item", "add", "i1", "--task", "w1", "--title", "i", "--key", "CPZED-I1")
+        before = self.rd()
+        for args in (("key", "i1", "CPZED-W1"), ("key", "winddown", "cpzed-i1"),
+                     ("item", "add", "i2", "--task", "w1", "--title", "j", "--key", "CPZED-W1"),
+                     ("link", "w1", "ticket", "CPZED-I1")):
+            self.assertNotEqual(self.run_cli(*args, check=False).returncode, 0, args)
+        self.assertEqual(self.rd(), before)
+        # a link ref and a key share one namespace too
+        self.run_cli("link", "w1", "ticket", "GLD-5")
+        self.assertNotEqual(self.run_cli("key", "i1", "gld-5", check=False).returncode, 0)
+        self.assertEqual(json.loads(self.run_cli("keys").stdout)["gld-5"],
+                         {"id": "w1", "level": "task", "via": "link"})
 
-    def test_ws_rm_needs_force_when_it_has_tickets(self):
+    def test_pr_is_a_deliverable_of_at_most_one_node(self):
         self.seed()
-        self.assertNotEqual(self.ws("rm", "CPZED-WINDDOWN", check=False).returncode, 0)
+        self.run_cli("item", "add", "i1", "--task", "w1", "--title", "i")
+        self.run_cli("deliverable", "add", "w1", "jclyons/zed#8")
+        self.run_cli("deliverable", "add", "w1", "8")  # same node: idempotent
+        before = self.rd()
+        for args in (("deliverable", "add", "i1", "8"), ("item", "add", "i2", "--task", "w1", "--title", "j",
+                                                          "--deliverable", "jclyons/zed#8")):
+            self.assertNotEqual(self.run_cli(*args, check=False).returncode, 0, args)
+        self.assertEqual(self.rd(), before)
+        self.assertEqual(self.task()["deliverables"], [{"kind": "pr", "ref": "jclyons/zed#8"}])
+        self.run_cli("deliverable", "rm", "w1", "8")
+        self.run_cli("deliverable", "add", "i1", "8")  # free again
+        self.assertEqual(self.task()["items"][0]["deliverables"], [{"kind": "pr", "ref": "jclyons/zed#8"}])
+
+    def test_link_set_and_remove(self):
+        self.seed()
+        self.run_cli("link", "w1", "ticket", "GLD-512")
+        self.run_cli("link", "winddown", "epic", "CPZED-1")
+        d = self.doc()
+        self.assertEqual(self.task(d)["link"], {"kind": "ticket", "ref": "GLD-512"})
+        self.assertEqual(d["workstreams"][0]["link"], {"kind": "epic", "ref": "CPZED-1"})
+        self.run_cli("link", "w1", "--rm")
+        self.assertIsNone(self.task()["link"])
+
+    def test_ws_rm_and_node_rm_need_force_when_not_empty(self):
+        self.seed()
+        self.assertNotEqual(self.ws("rm", "winddown", check=False).returncode, 0)
+        self.assertNotEqual(self.run_cli("node", "rm", "winddown", check=False).returncode, 0)
         self.assertEqual(len(self.doc()["workstreams"]), 1)
-        self.ws("rm", "CPZED-WINDDOWN", "--force")
+        self.run_cli("item", "add", "i1", "--task", "w1", "--title", "i")
+        self.assertNotEqual(self.run_cli("node", "rm", "w1", check=False).returncode, 0)
+        self.run_cli("node", "rm", "i1")
+        self.run_cli("node", "rm", "w1")
+        self.assertEqual(self.doc()["workstreams"][0]["tasks"], [])
+        self.ws("rm", "winddown")
         self.assertEqual(self.doc()["workstreams"], [])
 
-    def test_ticket_set_moves_between_workstreams(self):
+    def test_set_moves_between_parents(self):
         self.seed()
-        self.ws("add", "CPZED-OTHER", "--title", "o")
-        self.tk("set", "CPZED-W1", "--ws", "CPZED-OTHER")
+        self.ws("add", "other", "--title", "o")
+        self.run_cli("task", "add", "w2", "--ws", "winddown", "--title", "w2")
+        self.run_cli("item", "add", "i1", "--task", "w1", "--title", "i")
+        self.run_cli("set", "w1", "--parent", "other")
+        self.run_cli("set", "i1", "--parent", "w2")
         d = self.doc()
-        self.assertEqual([len(w["tickets"]) for w in d["workstreams"]], [0, 1])
+        self.assertEqual([[t["id"] for t in w["tasks"]] for w in d["workstreams"]], [["w2"], ["w1"]])
+        self.assertEqual([i["id"] for i in d["workstreams"][0]["tasks"][0]["items"]], ["i1"])
 
     def test_projects_are_separate_files(self):
-        self.ws("add", "CPZED-A", "--title", "a", "--project", "other")
+        self.ws("add", "a", "--title", "a", "--project", "other")
         self.assertEqual(self.doc()["workstreams"], [])
-        self.assertEqual(json.loads(self.ws("list", "--project", "other").stdout)["workstreams"][0]["key"], "CPZED-A")
+        self.assertEqual(json.loads(self.ws("list", "--project", "other").stdout)["workstreams"][0]["id"], "a")
 
-    def test_concurrent_ws_and_ticket_writes_lose_nothing(self):
-        self.ws("add", "CPZED-C", "--title", "c")
+    # --- corrupt / old files (tester, PR #35) ---
+
+    def write_raw(self, text):
+        os.makedirs(os.path.dirname(self.wpath()), exist_ok=True)
+        with open(self.wpath(), "w") as f:
+            f.write(text)
+
+    def test_corrupt_file_refuses_every_verb_and_stays_untouched(self):
+        for n, raw in enumerate(("{not json", "", "[]", '{"version": 2, "workstreams": 5}',
+                                 '{"version": 9, "workstreams": []}', '{"version": 2, "workstreams": [{"title": "no id"}]}',
+                                 '{"version": 2, "workstreams": [{"id": "a"}, {"id": "A"}]}',
+                                 '{"version": 1, "workstreams": [{"key": "CPZED-A", "tickets": [{"title": "keyless"}]}]}',
+                                 '{"workstreams": []}')):
+            self.write_raw(raw)
+            verbs = [("ws", "add", "y", "--title", "y"), ("ws", "rm", "y"), ("ws", "repos", "a/b"),
+                     ("task", "add", "t", "--ws", "a", "--title", "t"), ("set", "a", "--state", "done"),
+                     ("key", "a", "k"), ("own", "a", "s"), ("link", "a", "--rm"), ("node", "rm", "a"),
+                     ("deliverable", "add", "a", "3"), ("ws", "list"), ("keys",)]
+            for v in verbs:
+                p = self.run_cli(*v, check=False)
+                self.assertNotEqual(p.returncode, 0, (raw, v))
+                self.assertIn("corrupt", p.stderr, (raw, v))
+                self.assertNotIn("Traceback", p.stderr, (raw, v))  # a clear error, not a crash
+            p = self.run_cli("tree", "--all", "--json", check=False)
+            self.assertNotEqual(p.returncode, 0, raw)
+            self.assertEqual(self.rd(), raw, "file was touched")
+            self.assertEqual([f for f in os.listdir(os.path.dirname(self.wpath())) if "corrupt" in f or f.endswith(".bak")], [])
+
+    def test_unreadable_file_is_not_treated_as_empty(self):
+        self.seed()
+        os.chmod(self.wpath(), 0)
+        try:
+            if os.access(self.wpath(), os.R_OK):
+                self.skipTest("running as a user that ignores file modes")
+            p = self.ws("add", "y", "--title", "y", check=False)
+            self.assertNotEqual(p.returncode, 0)
+        finally:
+            os.chmod(self.wpath(), 0o644)
+        self.assertEqual(self.doc()["workstreams"][0]["id"], "winddown")
+
+    V1 = {"version": 1, "project": "cpzed", "repos": ["jclyons/zed"], "workstreams": [
+        {"key": "CPZED-WINDDOWN", "title": "Wind-down", "group": "B", "state": "building", "doc": "", "extra": 1,
+         "tickets": [{"key": "CPZED-W1", "title": "Stop record", "state": "done",
+                      "aliases": ["CPZED-WINDDOWN W1"], "sessions": ["cpzed-w1"]}]}]}
+
+    def test_v1_file_loads_and_upgrades_only_on_the_next_write(self):
+        self.write_raw(json.dumps(self.V1))
+        before = self.rd()
+        d = self.doc()  # a read: file untouched
+        self.assertEqual(self.rd(), before)
+        self.assertEqual(d["version"], 2)
+        w = d["workstreams"][0]
+        self.assertEqual((w["id"], w["state"], w["extra"]), ("cpzed-winddown", "building", 1))
+        t = w["tasks"][0]
+        self.assertEqual((t["id"], t["owners"], t["keys"], t["state"], t["link"], t["deliverables"], t["items"]),
+                         ("cpzed-w1", ["cpzed-w1"], ["CPZED-W1", "CPZED-WINDDOWN W1"], "done", None, [], []))
+        self.set_data({"prs": {"jclyons/zed#3": pr_node(3, "CPZED-W1: x", state="MERGED")}, "branches": {},
+                       "lists": {"jclyons/zed": [{"number": 3, "title": "CPZED-W1: x", "headRefName": "b3", "state": "MERGED"}]}})
+        out = json.loads(self.run_cli("tree", "--all", "--json").stdout)
+        validate(out, TREE_SCHEMA)
+        self.assertEqual(out["workstreams"][0]["children"][0]["deliverables"][0]["ref"], "jclyons/zed#3")
+        self.assertEqual(self.rd(), before)  # tree never writes it
+        self.run_cli("own", "cpzed-w1", "cpzed-manager")  # the next write
+        raw = json.loads(self.rd())
+        self.assertEqual(raw["version"], 2)
+        self.assertNotIn("tickets", raw["workstreams"][0])
+        t2 = raw["workstreams"][0]["tasks"][0]
+        self.assertEqual((t2["id"], t2["keys"], t2["owners"]),
+                         ("cpzed-w1", ["CPZED-W1", "CPZED-WINDDOWN W1"], ["cpzed-w1", "cpzed-manager"]))
+
+    def test_v2_file_stays_v2_and_keeps_unknown_fields(self):
+        self.seed()
+        raw = json.loads(self.rd())
+        raw["workstreams"][0]["custom"] = {"a": 1}
+        self.write_raw(json.dumps(raw))
+        self.run_cli("own", "w1", "x")
+        raw = json.loads(self.rd())
+        self.assertEqual((raw["version"], raw["workstreams"][0]["custom"]), (2, {"a": 1}))
+
+    def test_concurrent_writes_lose_nothing(self):
+        self.ws("add", "c", "--title", "c")
         n = 12
         errs = []
         jobs = []
         for i in range(n):
-            jobs.append(("ticket", "add", "CPZED-T%d" % i, "--ws", "CPZED-C", "--title", "t%d" % i))
-            jobs.append(("ws", "add", "CPZED-W%d" % i, "--title", "w%d" % i))
+            jobs.append(("task", "add", "t%d" % i, "--ws", "c", "--title", "t%d" % i))
+            jobs.append(("ws", "add", "w%d" % i, "--title", "w%d" % i))
 
         def run(job):
             p = self.run_cli(*job, extra={"CPZED_DELIVERABLES_TEST_HOLD_MS": "120"}, check=False)
@@ -474,21 +608,18 @@ class WorkstreamsFile(Base):
         [t.join() for t in ts]
         self.assertEqual(errs, [])
         d = self.doc()
-        self.assertEqual(sorted(w["key"] for w in d["workstreams"]),
-                         sorted(["CPZED-C"] + ["CPZED-W%d" % i for i in range(n)]))
-        c = next(w for w in d["workstreams"] if w["key"] == "CPZED-C")
-        self.assertEqual(sorted(t["key"] for t in c["tickets"]), sorted("CPZED-T%d" % i for i in range(n)))
-        # follow-up owner/alias writes on the same tickets, also concurrent
-        jobs = [("ticket", "own", "CPZED-T%d" % i, "sess") for i in range(n)] + \
-               [("ticket", "alias", "CPZED-T%d" % i, "old T%d" % i) for i in range(n)]
+        self.assertEqual(sorted(w["id"] for w in d["workstreams"]), sorted(["c"] + ["w%d" % i for i in range(n)]))
+        c = next(w for w in d["workstreams"] if w["id"] == "c")
+        self.assertEqual(sorted(t["id"] for t in c["tasks"]), sorted("t%d" % i for i in range(n)))
+        jobs = [("own", "t%d" % i, "sess") for i in range(n)] + [("key", "t%d" % i, "old T%d" % i) for i in range(n)]
         ts = [threading.Thread(target=run, args=(j,)) for j in jobs]
         [t.start() for t in ts]
         [t.join() for t in ts]
         self.assertEqual(errs, [])
-        c = next(w for w in self.doc()["workstreams"] if w["key"] == "CPZED-C")
-        for t in c["tickets"]:
-            self.assertEqual(t["sessions"], ["sess"], t)
-            self.assertEqual(t["aliases"], ["old " + t["key"][len("CPZED-"):]], t)
+        c = next(w for w in self.doc()["workstreams"] if w["id"] == "c")
+        for t in c["tasks"]:
+            self.assertEqual(t["owners"], ["sess"], t)
+            self.assertEqual(t["keys"], ["old T" + t["id"][1:]], t)
 
 
 class Tree(Base):
@@ -501,8 +632,11 @@ class Tree(Base):
     def ws(self, *a):
         return self.run_cli("ws", *a)
 
-    def tk(self, *a):
-        return self.run_cli("ticket", *a)
+    def task(self, i, ws, *a):
+        return self.run_cli("task", "add", i, "--ws", ws, "--title", i, *a)
+
+    def item(self, i, task, *a):
+        return self.run_cli("item", "add", i, "--task", task, "--title", i, *a)
 
     def set_gh(self, prs, lists=None, branches=None):
         self.set_data({"prs": {"jclyons/zed#%d" % n: node for n, node in prs.items()},
@@ -518,156 +652,240 @@ class Tree(Base):
     def pr_list_calls(self):
         return [c for c in self.gh_calls() if c.startswith("pr list")]
 
-    def find(self, out, tkey):
-        for w in out["workstreams"]:
-            for t in w["tickets"]:
-                if t["key"] == tkey:
-                    return t
-        raise AssertionError("ticket %s not in tree" % tkey)
+    def find(self, out, i):
+        def rec(nodes):
+            for n in nodes:
+                if n["id"] == i:
+                    return n
+                r = rec(n["children"])
+                if r:
+                    return r
+        r = rec(out["workstreams"])
+        if not r:
+            raise AssertionError("node %s not in tree" % i)
+        return r
+
+    def refs(self, node):
+        return [p["ref"] for p in node["deliverables"]]
 
     def seed_w1(self):
-        self.ws("add", "CPZED-WINDDOWN", "--title", "Wind-down", "--state", "building")
-        self.tk("add", "CPZED-W1", "--ws", "CPZED-WINDDOWN", "--title", "Stop record", "--alias", "CPZED-WINDDOWN W1")
+        self.ws("add", "winddown", "--title", "Wind-down", "--state", "building")
+        self.task("w1", "winddown", "--key", "CPZED-W1", "--key", "CPZED-WINDDOWN W1")
 
-    # --- the D1b acceptance row ---
+    # --- the D1c acceptance rows ---
 
-    def test_a_alias_lands_ledger_and_title_on_one_ticket(self):
+    def test_a_unlinked_task_with_key_gets_the_pr_titled_with_it(self):
         self.seed_w1()
         self.set_gh({30: pr_node(30, "CPZED-W1: stop record"), 31: pr_node(31, "CPZED-W1b is not a key: x")})
         self.set_ledger({"pr": 30, "sha": "h" * 40, "ticket": "CPZED-WINDDOWN W1"},
                         {"pr": 31, "sha": "h" * 40, "ticket": "CPZED-WINDDOWN W1"})
-        # a third PR reaches the ticket by title only
         with open(self.data) as f:
             d = json.load(f)
         d["prs"]["jclyons/zed#32"] = pr_node(32, "CPZED-W1: follow-up")
         d["lists"]["jclyons/zed"].append({"number": 32, "title": "CPZED-W1: follow-up", "headRefName": "b32", "state": "OPEN"})
         self.set_data(d)
         out = self.tree("--all")
-        t = self.find(out, "CPZED-W1")
-        self.assertEqual([(p["ref"], p["ticket"], p["ticket_source"]) for p in t["prs"]],
-                         [("jclyons/zed#30", "CPZED-W1", "ledger"), ("jclyons/zed#31", "CPZED-W1", "ledger"),
-                          ("jclyons/zed#32", "CPZED-W1", "title")])
+        t = self.find(out, "w1")
+        self.assertIsNone(t["link"])
+        self.assertEqual([(p["ref"], p["node"], p["source"], p["ticket_source"]) for p in t["deliverables"]],
+                         [("jclyons/zed#30", "w1", "ledger", "ledger"), ("jclyons/zed#31", "w1", "ledger", "ledger"),
+                          ("jclyons/zed#32", "w1", "title", "title")])
         self.assertEqual(out["unfiled"], [])
-        self.assertEqual(len(out["workstreams"]), 1)
-        self.assertEqual(len(out["workstreams"][0]["tickets"]), 1)
+        self.assertEqual(self.find(out, "winddown")["deliverables"], [])
 
-    def test_b_two_sessions_on_one_pr_one_row_both_owners(self):
-        self.ws("add", "CPZED-DELIV", "--title", "Deliverables")
-        self.tk("add", "CPZED-D1", "--ws", "CPZED-DELIV", "--title", "collector")
+    def test_b_item_explicit_deliverable_beats_ledger_key(self):
+        self.ws("add", "q", "--title", "q")
+        self.task("cpzed-22", "q", "--key", "CPZED-22")
+        self.item("22b", "cpzed-22", "--deliverable", "jclyons/zed#8")
+        self.item("22c", "cpzed-22", "--deliverable", "jclyons/zed#9", "--state", "done")
+        self.set_gh({6: pr_node(6, "CPZED-22: a", state="MERGED"), 8: pr_node(8, "CPZED-22b: b", state="MERGED"),
+                     9: pr_node(9, "CPZED-22c: c", state="MERGED")})
+        self.set_ledger(*[{"pr": n, "sha": "h" * 40, "ticket": "CPZED-22"} for n in (6, 8, 9)])
+        out = self.tree("--all")
+        t = self.find(out, "cpzed-22")
+        self.assertEqual(self.refs(t), ["jclyons/zed#6"])
+        self.assertEqual(self.refs(self.find(out, "22b")), ["jclyons/zed#8"])
+        d = self.find(out, "22b")["deliverables"][0]
+        self.assertEqual((d["source"], d["node"], d["ticket"], d["ticket_source"]), ("explicit", "22b", "CPZED-22", "ledger"))
+        self.assertEqual(self.find(out, "22c")["deliverables"][0]["source"], "explicit")
+        self.assertEqual(out["unfiled"], [])
+        self.assertEqual(t["progress"], {"done": 3, "total": 3})  # own PR + two done items (install not tracked)
+
+    def test_c_linked_ticket_without_prs_counts_from_own_state_link_never_counts(self):
+        self.ws("add", "w", "--title", "w", "--state", "building")
+        self.task("a", "w", "--link", "ticket:GLD-1", "--state", "done")
+        self.task("b", "w", "--link", "ticket:GLD-2")
+        self.task("c", "w", "--state", "done")  # no link, no PR
+        self.run_cli("link", "w", "epic", "GLD-9")
+        self.set_gh({})
+        out = self.tree("--all")
+        self.assertEqual(self.find(out, "a")["progress"], {"done": 1, "total": 1})
+        self.assertEqual(self.find(out, "b")["progress"], {"done": 0, "total": 1})
+        self.assertEqual(self.find(out, "c")["progress"], {"done": 1, "total": 1})
+        self.assertEqual(self.find(out, "w")["progress"], {"done": 2, "total": 3})
+        self.assertEqual(self.find(out, "a")["link"], {"kind": "ticket", "ref": "GLD-1"})
+        # adding or removing a link never changes any progress number
+        snap = json.dumps([(n["id"], n["progress"]) for n in (self.find(out, x) for x in "abcw")])
+        for args in (("link", "b", "ticket", "GLD-7"), ("link", "a", "--rm"), ("link", "w", "--rm")):
+            self.run_cli(*args)
+            o2 = self.tree("--all")
+            self.assertEqual(json.dumps([(n["id"], n["progress"]) for n in (self.find(o2, x) for x in "abcw")]), snap)
+
+    def test_d_pr_found_by_linked_ticket_key_and_added_explicitly_appears_once(self):
+        self.ws("add", "w", "--title", "w")
+        self.task("a", "w", "--link", "ticket:CPZED-50")
+        self.set_gh({50: pr_node(50, "CPZED-50: via the linked ticket"), 51: pr_node(51, "CPZED-50: another")})
+        out = self.tree("--all")
+        a = self.find(out, "a")
+        self.assertEqual([(p["ref"], p["source"]) for p in a["deliverables"]],
+                         [("jclyons/zed#50", "title"), ("jclyons/zed#51", "title")])
+        self.run_cli("deliverable", "add", "a", "50")  # the same PR, now explicit too
+        out = self.tree("--all")
+        a = self.find(out, "a")
+        self.assertEqual([(p["ref"], p["source"]) for p in a["deliverables"]],
+                         [("jclyons/zed#50", "explicit"), ("jclyons/zed#51", "title")])
+        self.assertEqual(sum(1 for w in out["workstreams"] for p in w["children"][0]["deliverables"] if p["ref"].endswith("#50")), 1)
+        self.assertEqual(out["unfiled"], [])
+        self.assertEqual(a["progress"]["total"], 2)  # counted once
+
+    def test_e_key_naming_only_a_workstream_is_unfiled_with_a_reason(self):
+        self.ws("add", "w", "--title", "w")
+        self.run_cli("link", "w", "epic", "CPZED-EP")
+        self.task("a", "w", "--key", "CPZED-A")
+        self.set_gh({1: pr_node(1, "CPZED-EP: epic-level"), 2: pr_node(2, "CPZED-TYPO: oops"), 3: pr_node(3, "no key"),
+                     4: pr_node(4, "CPZED-A: ok")})
+        out = self.tree("--all")
+        self.assertEqual([(p["ref"], p["ticket"], p.get("reason")) for p in out["unfiled"]],
+                         [("jclyons/zed#1", "CPZED-EP", "matches workstream w only"),
+                          ("jclyons/zed#2", "CPZED-TYPO", None), ("jclyons/zed#3", None, None)])
+        self.assertEqual(self.refs(self.find(out, "a")), ["jclyons/zed#4"])
+
+    def test_f_two_sessions_on_one_pr_one_row_both_owners(self):
+        self.ws("add", "deliv", "--title", "Deliverables")
+        self.task("d1", "deliv", "--key", "CPZED-D1")
         self.set_gh({34: pr_node(34, "CPZED-D1: collector")})
         self.run_cli("add", "pr", "34", "--session", "cpzed-d1")
         self.run_cli("add", "pr", "34", "--session", "cpzed-manager")
         for args in (("--all",), ("--session", "cpzed-d1", "--session", "cpzed-manager"),
                      ("--session", "cpzed-manager", "--session", "cpzed-d1", "--session", "cpzed-d1")):
-            out = self.tree(*args)
-            t = self.find(out, "CPZED-D1")
-            self.assertEqual(len(t["prs"]), 1, args)
-            self.assertEqual(sorted(t["prs"][0]["owners"]), ["cpzed-d1", "cpzed-manager"], args)
+            t = self.find(self.tree(*args), "d1")
+            self.assertEqual(len(t["deliverables"]), 1, args)
+            self.assertEqual(sorted(t["deliverables"][0]["owners"]), ["cpzed-d1", "cpzed-manager"], args)
             self.assertEqual(sorted(t["owners"]), ["cpzed-d1", "cpzed-manager"], args)
-        # owners follow the --session order, then alphabetical
         out = self.tree("--session", "cpzed-manager", "--session", "cpzed-d1")
-        self.assertEqual(self.find(out, "CPZED-D1")["prs"][0]["owners"], ["cpzed-manager", "cpzed-d1"])
+        self.assertEqual(self.find(out, "d1")["deliverables"][0]["owners"], ["cpzed-manager", "cpzed-d1"])
 
-    def test_c_prless_done_ticket_counts_one_of_one(self):
-        self.ws("add", "CPZED-WINDDOWN", "--title", "Wind-down", "--state", "building")
-        self.tk("add", "CPZED-W5", "--ws", "CPZED-WINDDOWN", "--title", "adoption", "--state", "done")
-        self.tk("add", "CPZED-W6", "--ws", "CPZED-WINDDOWN", "--title", "later", "--state", "queued")
-        self.set_gh({})
-        out = self.tree("--all")
-        self.assertEqual(self.find(out, "CPZED-W5")["progress"], {"done": 1, "total": 1})
-        self.assertEqual(self.find(out, "CPZED-W6")["progress"], {"done": 0, "total": 1})
-        self.assertEqual(out["workstreams"][0]["progress"], {"done": 1, "total": 2})
-
-    def test_d_unknown_key_and_keyless_prs_are_unfiled(self):
-        self.ws("add", "CPZED-DELIV", "--title", "Deliverables")
-        self.tk("add", "CPZED-D1", "--ws", "CPZED-DELIV", "--title", "collector")
-        self.set_gh({40: pr_node(40, "CPZED-TYPO: oops"), 41: pr_node(41, "no key at all"),
-                     42: pr_node(42, "CPZED-D1: ok")})
-        out = self.tree("--all")
-        self.assertEqual([(p["ref"], p["ticket"]) for p in out["unfiled"]],
-                         [("jclyons/zed#40", "CPZED-TYPO"), ("jclyons/zed#41", None)])
-        self.assertEqual([p["ref"] for p in self.find(out, "CPZED-D1")["prs"]], ["jclyons/zed#42"])
-
-    def test_e_one_pr_list_per_repo_per_ten_minutes(self):
+    def test_g_one_pr_list_per_repo_per_ten_minutes(self):
         self.ws("repos", "jclyons/zed", "jclyons/other")
         self.set_gh({50: pr_node(50, "CPZED-X: y")})
         self.tree("--all")
-        self.assertEqual(len(self.pr_list_calls()), 2, self.gh_calls())  # one per repo
-        self.tree("--all")
-        self.tree("--all", "--refresh")  # --refresh refreshes PR progress, not the discovery list
         self.assertEqual(len(self.pr_list_calls()), 2, self.gh_calls())
-        self.tree("--all", extra={"CPZED_DELIVERABLES_LIST_TTL": "0"})  # list older than the TTL: asked again
+        self.tree("--all")
+        self.tree("--all", "--refresh")
+        self.assertEqual(len(self.pr_list_calls()), 2, self.gh_calls())
+        self.tree("--all", extra={"CPZED_DELIVERABLES_LIST_TTL": "0"})
         self.assertEqual(len(self.pr_list_calls()), 4, self.gh_calls())
 
-    def test_f_output_validates_against_tree_schema(self):
+    def test_h_output_validates_against_tree_schema_v2(self):
         self.seed_w1()
+        self.item("i1", "w1", "--link", "sub-task:GLD-3")
         self.set_gh({60: pr_node(60, "CPZED-W1: a", statuses=(("reviewer", "SUCCESS"),)), 61: pr_node(61, "zzz")})
         self.run_cli("add", "pr", "60", "--session", "s")
         out = self.tree("--all")
         self.tree("--session", "s")
+        self.assertEqual((out["version"], out["kind"], out["project"], out["install_tracking"]), (2, "tree", "cpzed", False))
+        for path in (("workstreams", 0, "progress"), ("workstreams", 0, "children", 0, "children", 0, "level"),
+                     ("unfiled", 0, "owners"), ("unfiled", 0, "node")):
+            bad = json.loads(json.dumps(out))
+            node = bad
+            for k in path[:-1]:
+                node = node[k]
+            del node[path[-1]]
+            with self.assertRaises(AssertionError, msg=path):
+                validate(bad, TREE_SCHEMA)
         bad = json.loads(json.dumps(out))
-        del bad["workstreams"][0]["tickets"][0]["progress"]
+        bad["version"] = 1
         with self.assertRaises(AssertionError):
             validate(bad, TREE_SCHEMA)
-        bad = json.loads(json.dumps(out))
-        del bad["unfiled"][0]["owners"]
-        with self.assertRaises(AssertionError):
-            validate(bad, TREE_SCHEMA)
-        self.assertEqual((out["version"], out["kind"], out["project"]), (1, "tree", "cpzed"))
 
-    # --- rollups, scope, robustness ---
+    # --- install stopgap, rollups, scope, robustness ---
 
-    def test_installed_prs_roll_up_and_manager_state_is_never_overwritten(self):
+    def test_no_deployed_json_counts_merged_and_marks_install_unknown(self):
+        self.seed_w1()
+        self.set_gh({1: pr_node(1, "CPZED-W1: x", state="MERGED", merge_oid="c" * 40), 2: pr_node(2, "CPZED-W1: y")})
+        out = self.tree("--all")
+        self.assertFalse(out["install_tracking"])
+        t = self.find(out, "w1")
+        self.assertEqual(t["progress"], {"done": 1, "total": 2})
+        self.assertEqual(t["deliverables"][0]["steps"][-1], {"label": "Installed ?", "state": "unknown"})
+        self.assertEqual(t["deliverables"][1]["steps"][-1], {"label": "Installed ?", "state": "unknown"})
+        self.set_gh({1: pr_node(1, "CPZED-W1: x", state="MERGED", merge_oid="c" * 40)})
+        self.ws("add", "winddown", "--state", "done")
+        self.run_cli("set", "w1", "--state", "done")
+        out = self.tree("--all", extra={"CPZED_DELIVERABLES_TTL": "0", "CPZED_DELIVERABLES_LIST_TTL": "0"})
+        self.assertEqual(self.find(out, "w1")["progress"], {"done": 1, "total": 1})
+        self.assertFalse(self.find(out, "w1")["mismatch"])
+
+    def test_installed_prs_roll_up_strictly_once_deployed_json_exists(self):
         shas = self.make_git()
         os.makedirs(os.path.join(self.home, ".claude", "deliverables"), exist_ok=True)
         with open(os.path.join(self.home, ".claude", "deliverables", "deployed.json"), "w") as f:
             json.dump({"commit": shas[2], "version": "1.0"}, f)
-        self.ws("add", "CPZED-DELIV", "--title", "Deliverables", "--state", "done")
-        self.tk("add", "CPZED-D1", "--ws", "CPZED-DELIV", "--title", "a", "--state", "done")
-        self.tk("add", "CPZED-D2", "--ws", "CPZED-DELIV", "--title", "b", "--state", "building")
+        self.ws("add", "deliv", "--title", "Deliverables", "--state", "done")
+        self.task("d1", "deliv", "--key", "CPZED-D1", "--state", "done")
+        self.task("d2", "deliv", "--key", "CPZED-D2", "--state", "building")
         self.set_gh({1: pr_node(1, "CPZED-D1: x", state="MERGED", merge_oid=shas[1]),
                      2: pr_node(2, "CPZED-D1: y"),
                      3: pr_node(3, "CPZED-D2: z", state="MERGED", merge_oid=shas[0]),
                      4: pr_node(4, "CPZED-D2: closed", state="CLOSED")})
         out = self.tree("--all")
-        d1, d2 = self.find(out, "CPZED-D1"), self.find(out, "CPZED-D2")
+        self.assertTrue(out["install_tracking"])
+        d1, d2 = self.find(out, "d1"), self.find(out, "d2")
         self.assertEqual(d1["progress"], {"done": 1, "total": 2})
-        self.assertEqual((d1["state"], d1["mismatch"]), ("done", True))  # flagged, not rewritten
+        self.assertEqual((d1["state"], d1["mismatch"]), ("done", True))
         self.assertIn("1/2", d1["mismatch_reason"])
-        # a CLOSED, never-merged PR is shown but not counted
         self.assertEqual(d2["progress"], {"done": 1, "total": 1})
         self.assertEqual(d2["state"], "building")
-        self.assertTrue(d2["mismatch"])  # fully delivered but the manager still says building
-        self.assertEqual([p.get("counted", True) for p in d2["prs"]], [True, False])
-        ws = out["workstreams"][0]
+        self.assertTrue(d2["mismatch"])
+        self.assertEqual([p.get("counted", True) for p in d2["deliverables"]], [True, False])
+        ws = self.find(out, "deliv")
         self.assertEqual(ws["progress"], {"done": 1, "total": 2})
         self.assertEqual((ws["state"], ws["mismatch"]), ("done", True))
 
-    def test_session_scope_is_the_union_of_owned_and_manifest_tickets(self):
-        self.ws("add", "CPZED-A", "--title", "A")
-        self.ws("add", "CPZED-B", "--title", "B")
-        self.tk("add", "CPZED-A1", "--ws", "CPZED-A", "--title", "a1", "--session", "one")
-        self.tk("add", "CPZED-A2", "--ws", "CPZED-A", "--title", "a2")
-        self.tk("add", "CPZED-B1", "--ws", "CPZED-B", "--title", "b1")
-        self.tk("add", "CPZED-B2", "--ws", "CPZED-B", "--title", "b2")
-        self.set_gh({1: pr_node(1, "CPZED-A1: x"), 2: pr_node(2, "CPZED-B1: y"), 3: pr_node(3, "CPZED-B2: z"),
-                     4: pr_node(4, "CPZED-A1: other pr of an owned ticket")})
-        self.run_cli("add", "pr", "2", "--session", "two")  # B1 reaches `two` through its manifest only
+    def test_session_scope_includes_owned_nodes_and_partial_ancestors(self):
+        self.ws("add", "a", "--title", "A")
+        self.ws("add", "b", "--title", "B")
+        self.task("a1", "a", "--key", "CPZED-A1", "--owner", "one")
+        self.task("a2", "a", "--key", "CPZED-A2")
+        self.task("b1", "b", "--key", "CPZED-B1")
+        self.item("b1x", "b1", "--key", "CPZED-B1X")
+        self.item("b1y", "b1", "--key", "CPZED-B1Y")
+        self.task("b2", "b", "--key", "CPZED-B2")
+        self.set_gh({1: pr_node(1, "CPZED-A1: x"), 2: pr_node(2, "CPZED-B1X: y"), 3: pr_node(3, "CPZED-B2: z"),
+                     4: pr_node(4, "CPZED-A1: other pr of an owned task"), 5: pr_node(5, "CPZED-B1Y: not mine")})
+        self.run_cli("add", "pr", "2", "--session", "two")  # b1x reaches `two` through its manifest only
         out = self.tree("--session", "one", "--session", "two")
-        self.assertEqual([(w["key"], [t["key"] for t in w["tickets"]], w["partial"]) for w in out["workstreams"]],
-                         [("CPZED-A", ["CPZED-A1"], True), ("CPZED-B", ["CPZED-B1"], True)])
-        self.assertEqual([p["ref"] for p in self.find(out, "CPZED-A1")["prs"]], ["jclyons/zed#1", "jclyons/zed#4"])
+        self.assertEqual([(w["id"], w["partial"], [(t["id"], t["partial"], [i["id"] for i in t["children"]])
+                                                    for t in w["children"]]) for w in out["workstreams"]],
+                         [("a", True, [("a1", False, [])]), ("b", True, [("b1", True, ["b1x"])])])
+        self.assertEqual(self.refs(self.find(out, "a1")), ["jclyons/zed#1", "jclyons/zed#4"])
+        self.assertEqual(self.refs(self.find(out, "b1x")), ["jclyons/zed#2"])
         self.assertEqual(out["scope"], {"sessions": ["one", "two"], "all": False})
         graphql = [c for c in self.gh_calls() if c.startswith("api graphql")]
         self.assertEqual(len(graphql), 1)
-        self.assertNotIn("pr3:", graphql[0])  # B2 is out of scope: never fetched
-        self.assertEqual([w["key"] for w in self.tree("--session", "one")["workstreams"]], ["CPZED-A"])
-        one_only = self.tree("--session", "nobody")
-        self.assertEqual((one_only["workstreams"], one_only["unfiled"]), ([], []))
+        for n in (3, 5):
+            self.assertNotIn("pr%d:" % n, graphql[0])  # out of scope: never fetched
+        self.assertEqual([w["id"] for w in self.tree("--session", "one")["workstreams"]], ["a"])
+        nobody = self.tree("--session", "nobody")
+        self.assertEqual((nobody["workstreams"], nobody["unfiled"]), ([], []))
+        # an owned task brings all its items
+        self.run_cli("own", "b1", "three")
+        full = self.find(self.tree("--session", "three"), "b1")
+        self.assertEqual(([i["id"] for i in full["children"]], full["partial"]), (["b1x", "b1y"], False))
 
     def test_session_ids_resolve_and_manifest_only_prs_are_unfiled(self):
-        self.ws("add", "CPZED-DELIV", "--title", "Deliverables")
-        self.set_gh({70: pr_node(70, "keyless")}, lists=[])  # discovery lists nothing: title comes from the fetch
+        self.ws("add", "deliv", "--title", "Deliverables")
+        self.set_gh({70: pr_node(70, "keyless")}, lists=[])
         self.run_cli("add", "pr", "70", "--session", "named", "--session-id", "abcd1234")
         out = self.tree("--session", "abcd1234")
         self.assertEqual(out["scope"]["sessions"], ["named"])
@@ -675,31 +893,39 @@ class Tree(Base):
                          [("jclyons/zed#70", ["named"], False)])
         self.assertEqual(out["unfiled"][0]["title"], "keyless")
 
-    def test_manifest_pr_missing_from_discovery_still_reaches_its_ticket(self):
-        self.ws("add", "CPZED-DELIV", "--title", "Deliverables")
-        self.tk("add", "CPZED-D1", "--ws", "CPZED-DELIV", "--title", "collector")
+    def test_manifest_pr_missing_from_discovery_still_reaches_its_task(self):
+        self.ws("add", "deliv", "--title", "Deliverables")
+        self.task("d1", "deliv", "--key", "CPZED-D1")
         self.set_gh({75: pr_node(75, "CPZED-D1: not in the 100 newest")}, lists=[])
         self.run_cli("add", "pr", "75", "--session", "builder")
         out = self.tree("--session", "builder")
-        self.assertEqual([p["ref"] for p in self.find(out, "CPZED-D1")["prs"]], ["jclyons/zed#75"])
+        self.assertEqual(self.refs(self.find(out, "d1")), ["jclyons/zed#75"])
         self.assertEqual(out["unfiled"], [])
 
+    def test_explicit_deliverable_missing_from_discovery_is_fetched(self):
+        self.ws("add", "deliv", "--title", "Deliverables")
+        self.task("d1", "deliv", "--deliverable", "jclyons/zed#76")
+        self.set_gh({76: pr_node(76, "unrelated title")}, lists=[])
+        out = self.tree("--all")
+        self.assertEqual(self.refs(self.find(out, "d1")), ["jclyons/zed#76"])
+        self.assertEqual(self.find(out, "d1")["deliverables"][0]["title"], "unrelated title")
+
     def test_branch_items_attach_through_the_discovery_list(self):
-        self.ws("add", "CPZED-DELIV", "--title", "Deliverables")
-        self.tk("add", "CPZED-D1", "--ws", "CPZED-DELIV", "--title", "collector")
+        self.ws("add", "deliv", "--title", "Deliverables")
+        self.task("d1", "deliv", "--key", "CPZED-D1")
         self.set_gh({80: pr_node(80, "CPZED-D1: from a branch")})
         self.run_cli("add", "branch", "b80", "--session", "builder")
         out = self.tree("--session", "builder")
-        self.assertEqual(self.find(out, "CPZED-D1")["prs"][0]["owners"], ["builder"])
+        self.assertEqual(self.find(out, "d1")["deliverables"][0]["owners"], ["builder"])
 
     def test_discovery_failure_keeps_cached_list_and_flags_stale(self):
         self.seed_w1()
         self.set_gh({90: pr_node(90, "CPZED-W1: a")})
-        self.tree("--all", extra={"CPZED_DELIVERABLES_LIST_TTL": "0"})  # warm the list cache
+        self.tree("--all", extra={"CPZED_DELIVERABLES_LIST_TTL": "0"})
         out = self.tree("--all", extra={"CPZED_DELIVERABLES_LIST_TTL": "0", "FAKE_GH_MODE": "listfail"})
         self.assertTrue(out["stale"])
         self.assertIn("gh pr list failed", out["errors"]["jclyons/zed"])
-        self.assertEqual([p["ref"] for p in self.find(out, "CPZED-W1")["prs"]], ["jclyons/zed#90"])
+        self.assertEqual(self.refs(self.find(out, "w1")), ["jclyons/zed#90"])
         fresh = self.tree("--all")
         self.assertFalse(fresh["stale"])
         self.assertNotIn("errors", fresh)

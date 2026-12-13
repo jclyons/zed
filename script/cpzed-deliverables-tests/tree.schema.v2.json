@@ -1,0 +1,365 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cpzed-deliverables-tree-v2",
+  "title": "cpzed-deliverables tree --json, schema tree-v2 (append-only: new optional fields may appear)",
+  "type": "object",
+  "required": [
+    "version",
+    "kind",
+    "project",
+    "as_of",
+    "stale",
+    "install_tracking",
+    "scope",
+    "workstreams",
+    "unfiled"
+  ],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "enum": [
+        2
+      ]
+    },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "tree"
+      ]
+    },
+    "project": {
+      "type": "string"
+    },
+    "as_of": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "stale": {
+      "type": "boolean"
+    },
+    "errors": {
+      "type": "object"
+    },
+    "scope": {
+      "type": "object",
+      "required": [
+        "sessions",
+        "all"
+      ],
+      "properties": {
+        "sessions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "all": {
+          "type": "boolean"
+        }
+      }
+    },
+    "workstreams": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/workstream"
+      }
+    },
+    "unfiled": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/pr"
+      }
+    },
+    "install_tracking": {
+      "type": "boolean"
+    }
+  },
+  "$defs": {
+    "state": {
+      "type": "string",
+      "enum": [
+        "todo",
+        "active",
+        "blocked",
+        "done",
+        "unknown"
+      ]
+    },
+    "step": {
+      "type": "object",
+      "required": [
+        "label",
+        "state"
+      ],
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/state"
+        }
+      }
+    },
+    "progress": {
+      "type": "object",
+      "required": [
+        "done",
+        "total"
+      ],
+      "properties": {
+        "done": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "wsstate": {
+      "type": "string",
+      "enum": [
+        "queued",
+        "building",
+        "review",
+        "done",
+        "parked"
+      ]
+    },
+    "pr": {
+      "type": "object",
+      "required": [
+        "kind",
+        "ref",
+        "title",
+        "auto",
+        "url",
+        "progress",
+        "state",
+        "steps",
+        "shared_with",
+        "error",
+        "ticket",
+        "owners",
+        "node"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "pr"
+          ]
+        },
+        "ref": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "auto": {
+          "type": "boolean"
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "progress": {
+          "type": "object",
+          "required": [
+            "done",
+            "total"
+          ],
+          "properties": {
+            "done": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "total": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "state": {
+          "$ref": "#/$defs/state"
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/step"
+          }
+        },
+        "shared_with": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "detail": {
+          "type": "string"
+        },
+        "ticket": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ticket_source": {
+          "type": "string",
+          "enum": [
+            "manifest",
+            "ledger",
+            "title"
+          ]
+        },
+        "ledger": {
+          "type": "object"
+        },
+        "owners": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "counted": {
+          "type": "boolean"
+        },
+        "node": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "explicit",
+            "ledger",
+            "title",
+            "manifest"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        }
+      }
+    },
+    "workstream": {
+      "$ref": "#/$defs/node"
+    },
+    "link": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "kind",
+        "ref"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "epic",
+            "ticket",
+            "sub-task"
+          ]
+        },
+        "ref": {
+          "type": "string"
+        }
+      }
+    },
+    "strlist": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "node": {
+      "type": "object",
+      "required": [
+        "id",
+        "level",
+        "title",
+        "state",
+        "owners",
+        "link",
+        "keys",
+        "progress",
+        "mismatch",
+        "partial",
+        "deliverables",
+        "children"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,39}$"
+        },
+        "level": {
+          "type": "string",
+          "enum": [
+            "workstream",
+            "task",
+            "item"
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/wsstate"
+        },
+        "owners": {
+          "$ref": "#/$defs/strlist"
+        },
+        "link": {
+          "$ref": "#/$defs/link"
+        },
+        "keys": {
+          "$ref": "#/$defs/strlist"
+        },
+        "progress": {
+          "$ref": "#/$defs/progress"
+        },
+        "mismatch": {
+          "type": "boolean"
+        },
+        "mismatch_reason": {
+          "type": "string"
+        },
+        "partial": {
+          "type": "boolean"
+        },
+        "group": {
+          "type": "string"
+        },
+        "doc": {
+          "type": "string"
+        },
+        "deliverables": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/pr"
+          }
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/node"
+          }
+        }
+      }
+    }
+  }
+}

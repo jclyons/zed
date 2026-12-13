@@ -8,19 +8,24 @@ Design: designs/deliverables-pane.md (sandbox repo), ticket D1. Python 3 stdlib 
   cpzed-deliverables list [--session NAME] [--json]
   cpzed-deliverables status --session <id|name> --json [--refresh]
 
-D1b (workstreams -> tickets -> PRs; epic = workstream, see the design addendum 2026-12-12):
-  cpzed-deliverables ws add KEY --title T [--group G] [--state S] [--doc PATH] [--project P]   (upsert)
-  cpzed-deliverables ws rm KEY [--force] | ws list | ws repos [REPO ...]
-  cpzed-deliverables ticket add KEY --ws WS --title T [--state S] [--alias A ...] [--session NAME ...]   (upsert)
-  cpzed-deliverables ticket set KEY [--title T] [--state S] [--ws WS] | alias KEY ALIAS [--rm]
-                     | own KEY SESSION [--rm] | rm KEY
-  cpzed-deliverables tree --project P [--session ID ...] [--all] --json [--refresh]   (schema tree-v1)
-  States: queued | building | review | done | parked. The workstreams file is written ONLY by ws/ticket.
+D1c (independent hierarchy Workstream > Task > Item; each node may `link` to ONE Jira node, never counted):
+  cpzed-deliverables ws add ID --title T [--group G] [--state S] [--doc PATH] [--project P]   (upsert)
+  cpzed-deliverables ws rm ID [--force] | ws list | ws repos [REPO ...] | keys
+  cpzed-deliverables task add ID --ws WS | item add ID --task T   [--title T] [--state S] [--key K ...]
+                     [--owner SESSION ...] [--link KIND:REF] [--deliverable PR ...]   (upsert)
+  cpzed-deliverables set ID [--title T] [--state S] [--parent P] | link ID KIND REF | link ID --rm
+                     | key ID KEY [--rm] | own ID SESSION [--rm] | deliverable add|rm ID PR | node rm ID [--force]
+  cpzed-deliverables tree --project P [--session ID ...] [--all] --json [--refresh]   (schema tree-v2)
+  Ids are short slugs (w1, deliv); link kinds: workstream epic, task ticket, item sub-task.
+  A PR is a deliverable of a task/item: explicit (deliverable add) beats ledger key, then title key.
+  States: queued | building | review | done | parked. The workstreams file is written ONLY by these verbs;
+  a corrupt or unreadable file makes EVERY verb (reads too) refuse and leaves it untouched. A v1 file loads
+  in memory and becomes v2 on the next write.
 
 Files (all under $CPZED_DELIVERABLES_DIR, default ~/.claude/deliverables):
   <session>.json   manifest of refs (only writer: this CLI; flock + atomic replace)
   .cache.json      ref-keyed cache (shared by every session) + per-repo `gh pr list` discovery ("lists")
-  workstreams/<project>.json   workstreams + tickets (flock + atomic replace; PRs are always derived)
+  workstreams/<project>.json   workstreams > tasks > items (flock + atomic replace; PRs are always derived)
   deployed.json    optional {"commit": sha, "version": str}: the deployed build (for "Released")
 
 Environment (all optional; tests point them at a temp prefix):
@@ -425,6 +430,8 @@ def pr_steps(rec, ledger_hit):
         {"label": ("Released in %s" % rel.get("version") if rel and rel.get("version") else "Released"),
          "state": "done" if rel else "todo"},
     ]
+    if deployed() is None:  # install not tracked (no deployed.json): the last step is unknown, not todo
+        steps[-1] = {"label": "Installed ?", "state": "unknown"}
     return steps
 
 
@@ -628,11 +635,16 @@ def cmd_status(args):
     print(json.dumps(out, indent=2, sort_keys=True))
 
 
-# ---------- D1b: workstreams file (workstreams = epics -> tickets; PRs are always derived) ----------
+# ---------- D1c: workstreams file v2 (Workstream > Task > Item; independent of Jira; PRs are deliverables) ----------
 
+WS_VERSION = 2
 WS_STATES = ("queued", "building", "review", "done", "parked")
-KEY_RE = re.compile(r"[A-Z][A-Z0-9]*-[A-Za-z0-9-]+")
+KEY_RE = re.compile(r"[A-Z][A-Z0-9]*-[A-Za-z0-9-]+")   # a Jira key: only link.ref
+ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")          # CPZed's own short slug id
 NAME_RE = re.compile(r"\w[\w.-]*")
+LEVELS = ("workstream", "task", "item")
+LINK_KIND = {"workstream": "epic", "task": "ticket", "item": "sub-task"}
+EXPLICIT, RESOLVED = "explicit", ("ledger", "title", "manifest")
 
 
 def norm_key(s):
@@ -654,35 +666,130 @@ def ws_lock(project):
     return os.path.join(ddir(), "workstreams", "." + project + ".lock")
 
 
-def load_ws(project):
-    doc = read_json(ws_path(project), None)
-    if not isinstance(doc, dict):
-        doc = {}
-    doc["version"] = VERSION
+def corrupt(path, why):
+    raise SystemExit("workstreams file %s is corrupt or unreadable (%s): refusing to use it; "
+                     "fix or move it by hand (nothing was changed)" % (path, why))
+
+
+def v1_to_v2(raw, path):
+    """A v1 file (tickets[], key, aliases, sessions) -> the v2 shape in memory. Written back only by the next write."""
+    def need(cond, why):
+        if not cond:
+            corrupt(path, why)
+    out = {"version": WS_VERSION, "project": raw.get("project"), "repos": raw.get("repos"), "workstreams": []}
+    need(isinstance(raw.get("workstreams"), list), "workstreams is not a list")
+    for w in raw["workstreams"]:
+        need(isinstance(w, dict) and isinstance(w.get("key"), str) and w["key"], "v1 workstream without a key")
+        nw = {k: v for k, v in w.items() if k not in ("key", "tickets")}
+        nw.update({"id": w["key"].lower(), "owners": [], "link": None, "keys": []})
+        need(isinstance(w.get("tickets", []), list), "v1 tickets is not a list")
+        nw["tasks"] = []
+        for t in w.get("tickets", []):
+            need(isinstance(t, dict) and isinstance(t.get("key"), str) and t["key"], "v1 ticket without a key")
+            al, se = t.get("aliases", []), t.get("sessions", [])
+            need(isinstance(al, list) and isinstance(se, list), "v1 aliases/sessions is not a list")
+            nt = {k: v for k, v in t.items() if k not in ("key", "aliases", "sessions")}
+            nt.update({"id": t["key"].lower(), "owners": list(se), "link": None,
+                       "keys": [t["key"]] + [a for a in al if a != t["key"]], "deliverables": [], "items": []})
+            nw["tasks"].append(nt)
+        out["workstreams"].append(nw)
+    return out
+
+
+def check_doc(doc, path):
+    """Strict structural check: a malformed file is an error, never silently repaired or dropped."""
+    def need(cond, why):
+        if not cond:
+            corrupt(path, why)
+    need(isinstance(doc.get("repos", []), list) and all(isinstance(r, str) for r in doc.get("repos", [])),
+         "repos is not a list of strings")
+    need(isinstance(doc.get("workstreams"), list), "workstreams is not a list")
+    seen = set()
+
+    def node(n, level, where):
+        need(isinstance(n, dict), "%s is not an object" % where)
+        i = n.get("id")
+        need(isinstance(i, str) and ID_RE.fullmatch(i), "%s has no valid id" % where)
+        need(i.casefold() not in seen, "duplicate id %r" % i)
+        seen.add(i.casefold())
+        where = "%s %s" % (level, i)
+        need(isinstance(n.get("title", ""), str), "%s: title is not a string" % where)
+        need(n.get("state", "queued") in WS_STATES, "%s: bad state %r" % (where, n.get("state")))
+        for f in ("owners", "keys"):
+            need(isinstance(n.get(f, []), list) and all(isinstance(x, str) for x in n.get(f, [])),
+                 "%s: %s is not a list of strings" % (where, f))
+        ln = n.get("link")
+        need(ln is None or (isinstance(ln, dict) and isinstance(ln.get("kind"), str) and isinstance(ln.get("ref"), str)),
+             "%s: link is not null or {kind, ref}" % where)
+        dl = n.get("deliverables", [])
+        need(isinstance(dl, list) and all(isinstance(d, dict) and isinstance(d.get("ref"), str) and d.get("kind") == "pr"
+                                          for d in dl), "%s: bad deliverables" % where)
+        need(level != "workstream" or not dl, "%s: a workstream has no deliverables" % where)
+        return where
+
+    for w in doc["workstreams"]:
+        wh = node(w, "workstream", "a workstream")
+        need(isinstance(w.get("tasks", []), list), "%s: tasks is not a list" % wh)
+        for t in w.get("tasks", []):
+            th = node(t, "task", "a task")
+            need(isinstance(t.get("items", []), list), "%s: items is not a list" % th)
+            for it in t.get("items", []):
+                node(it, "item", "an item")
+
+
+def fill_defaults(doc, project):
+    doc["version"] = WS_VERSION
     doc["project"] = project
-    if not isinstance(doc.get("repos"), list) or not doc["repos"]:
+    if not doc.get("repos"):
         doc["repos"] = [default_repo()]
-    if not isinstance(doc.get("workstreams"), list):
-        doc["workstreams"] = []
-    for ws in doc["workstreams"]:
-        if isinstance(ws, dict):
-            if not isinstance(ws.get("tickets"), list):
-                ws["tickets"] = []
-            for t in ws["tickets"]:
-                if isinstance(t, dict):
-                    if not isinstance(t.get("aliases"), list):
-                        t["aliases"] = []
-                    if not isinstance(t.get("sessions"), list):
-                        t["sessions"] = []
-    doc["workstreams"] = [w for w in doc["workstreams"] if isinstance(w, dict) and w.get("key")]
-    for ws in doc["workstreams"]:
-        ws["tickets"] = [t for t in ws["tickets"] if isinstance(t, dict) and t.get("key")]
+    doc.setdefault("workstreams", [])
+    for w in doc["workstreams"]:
+        w.setdefault("title", "")
+        w.setdefault("group", "")
+        w.setdefault("doc", "")
+        w.setdefault("state", "queued")
+        w.setdefault("owners", [])
+        w.setdefault("link", None)
+        w.setdefault("keys", [])
+        w.setdefault("tasks", [])
+        for t in w["tasks"]:
+            for n, lst in (("items", []), ("deliverables", [])):
+                t.setdefault(n, lst)
+            for it in [t] + t["items"]:
+                it.setdefault("title", "")
+                it.setdefault("state", "queued")
+                it.setdefault("owners", [])
+                it.setdefault("link", None)
+                it.setdefault("keys", [])
+                it.setdefault("deliverables", [])
     return doc
+
+
+def load_ws(project):
+    """The workstreams doc in v2 shape. A missing file is an empty doc; a file that exists but cannot be read,
+    parsed or understood is an ERROR (never treated as empty), so no verb can overwrite it."""
+    path = ws_path(project)
+    try:
+        with open(path) as f:
+            raw = json.load(f)
+    except FileNotFoundError:
+        return fill_defaults({}, project)
+    except (OSError, ValueError) as e:
+        corrupt(path, str(e))
+    if not isinstance(raw, dict):
+        corrupt(path, "top level is not an object")
+    v = raw.get("version")
+    if isinstance(v, bool) or v not in (1, 2):
+        corrupt(path, "unsupported version %r" % (v,))
+    if v == 1:
+        raw = v1_to_v2(raw, path)
+    check_doc(raw, path)
+    return fill_defaults(raw, project)
 
 
 def ws_mutate(args, fn):
     """Read-modify-write the workstreams file under flock; fn(doc) edits doc and returns a message.
-    A SystemExit from fn aborts before anything is written."""
+    A SystemExit (bad input or a corrupt file) aborts before anything is written."""
     project = project_name(args)
     os.makedirs(os.path.dirname(ws_path(project)), exist_ok=True)
     with locked(ws_lock(project)):
@@ -694,10 +801,11 @@ def ws_mutate(args, fn):
     print(msg)
 
 
-def need_key(key):
-    if not KEY_RE.fullmatch(key):
-        raise SystemExit("bad key %r (want e.g. CPZED-W1)" % key)
-    return key
+def need_id(s):
+    i = str(s).strip().lower()
+    if not ID_RE.fullmatch(i):
+        raise SystemExit("bad id %r (want a short slug: a-z 0-9 and '-', at most 40 chars, e.g. w1)" % s)
+    return i
 
 
 def need_state(state):
@@ -712,70 +820,166 @@ def need_session(name):
     return name
 
 
-def find_ws(doc, key):
-    k = norm_key(key)
-    return next((w for w in doc["workstreams"] if norm_key(w["key"]) == k), None)
+def need_key_text(k):
+    k = " ".join(str(k).split())
+    if not k or len(k) > 100:
+        raise SystemExit("bad key %r (non-empty, at most 100 chars)" % k)
+    return k
 
 
-def find_ticket(doc, key):
-    k = norm_key(key)
+def need_link(level, kind, ref):
+    if kind != LINK_KIND[level]:
+        raise SystemExit("a %s links to a Jira %s, not %r" % (level, LINK_KIND[level], kind))
+    if not KEY_RE.fullmatch(ref or ""):
+        raise SystemExit("bad Jira key %r (want e.g. CPZED-12)" % ref)
+    return {"kind": kind, "ref": ref}
+
+
+def walk(doc):
+    """yield (level, parent, node) for every node, depth first."""
     for w in doc["workstreams"]:
-        for t in w["tickets"]:
-            if norm_key(t["key"]) == k:
-                return w, t
-    return None, None
+        yield "workstream", None, w
+        for t in w["tasks"]:
+            yield "task", w, t
+            for it in t["items"]:
+                yield "item", t, it
+
+
+def find_node(doc, i):
+    k = str(i).strip().casefold()
+    for level, parent, n in walk(doc):
+        if n["id"].casefold() == k:
+            return level, parent, n
+    return None, None, None
+
+
+def need_node(doc, i, level=None):
+    lv, parent, n = find_node(doc, i)
+    if n is None:
+        raise SystemExit("no node %r" % i)
+    if level and lv != level:
+        raise SystemExit("%r is a %s, not a %s" % (i, lv, level))
+    return lv, parent, n
+
+
+def names_of(n):
+    out = list(n["keys"])
+    if n.get("link"):
+        out.append(n["link"]["ref"])
+    return out
 
 
 def names_free(doc, names, mine=None):
-    """Every key/alias names exactly one ticket: refuse a name another ticket already owns."""
+    """Every key and link ref names exactly one node, across all levels."""
     taken = {}
-    for w in doc["workstreams"]:
-        for t in w["tickets"]:
-            if t is mine:
-                continue
-            for n in [t["key"]] + list(t["aliases"]):
-                taken[norm_key(n)] = t["key"]
-    for n in names:
-        if norm_key(n) in taken:
-            raise SystemExit("%r already names ticket %s" % (n, taken[norm_key(n)]))
+    for _, _, n in walk(doc):
+        if n is mine:
+            continue
+        for x in names_of(n):
+            taken[norm_key(x)] = n["id"]
+    for x in names:
+        if norm_key(x) in taken:
+            raise SystemExit("%r already names %s" % (x, taken[norm_key(x)]))
 
 
-def uniq_add(lst, v):
-    if v not in lst:
+def uniq_add(lst, v, norm=lambda x: x):
+    if all(norm(v) != norm(x) for x in lst):
         lst.append(v)
+
+
+def deliverable_holder(doc, ref):
+    for _, _, n in walk(doc):
+        if any(d["ref"] == ref for d in n.get("deliverables", [])):
+            return n
+    return None
+
+
+def new_node(i, title, extra):
+    n = {"id": i, "title": title, "state": "queued", "owners": [], "link": None, "keys": []}
+    n.update(extra)
+    return n
+
+
+def apply_fields(doc, n, level, args):
+    """--title --state --key --owner --link KIND:REF --deliverable (all optional, shared by task/item add)."""
+    if args.state:
+        need_state(args.state)
+    keys = [need_key_text(k) for k in (args.key or [])]
+    link = None
+    if args.link:
+        kind, _, ref = args.link.partition(":")
+        link = need_link(level, kind, ref)
+    refs = [norm_pr(r) for r in (args.deliverable or [])]
+    names_free(doc, keys + ([link["ref"]] if link else []), mine=n)
+    if len({norm_key(x) for x in keys + ([link["ref"]] if link else [])}) != len(keys) + (1 if link else 0):
+        raise SystemExit("a key or link is repeated")
+    for r in refs:
+        h = deliverable_holder(doc, r)
+        if h is not None and h is not n:
+            raise SystemExit("%s is already a deliverable of %s" % (r, h["id"]))
+    if args.title:
+        n["title"] = args.title
+    if args.state:
+        n["state"] = args.state
+    for k in keys:
+        uniq_add(n["keys"], k, norm_key)
+    for s in args.owner or []:
+        uniq_add(n["owners"], need_session(s))
+    if link:
+        n["link"] = link
+    for r in refs:
+        uniq_add(n["deliverables"], {"kind": "pr", "ref": r}, lambda d: d["ref"] if isinstance(d, dict) else d)
 
 
 def cmd_ws_add(args):
     def fn(doc):
-        need_key(args.key)
+        i = need_id(args.id)
         if args.state:
             need_state(args.state)
-        w = find_ws(doc, args.key)
+        lv, _, w = find_node(doc, i)
         verb = "updated"
+        if w is not None and lv != "workstream":
+            raise SystemExit("%s is already a %s" % (i, lv))
         if w is None:
             if not args.title:
                 raise SystemExit("ws add: --title is required for a new workstream")
-            w = {"key": args.key, "title": args.title, "group": "", "state": "queued", "doc": "", "tickets": []}
+            w = new_node(i, args.title, {"group": "", "doc": "", "tasks": []})
             doc["workstreams"].append(w)
             verb = "added"
         for field in ("title", "group", "state", "doc"):
             v = getattr(args, field)
             if v is not None:
                 w[field] = v
-        return "%s workstream %s" % (verb, w["key"])
+        return "%s workstream %s" % (verb, w["id"])
     ws_mutate(args, fn)
+
+
+def count_nodes(n):
+    return sum(1 + count_nodes(c) for c in n.get("tasks", []) + n.get("items", []))
 
 
 def cmd_ws_rm(args):
     def fn(doc):
-        w = find_ws(doc, args.key)
+        _, _, w = find_node(doc, args.id)
         if w is None:
             return "removed 0"
-        if w["tickets"] and not args.force:
-            raise SystemExit("workstream %s still has %d ticket(s); pass --force to remove them too"
-                             % (w["key"], len(w["tickets"])))
-        doc["workstreams"].remove(w)
-        return "removed workstream %s (%d ticket(s))" % (w["key"], len(w["tickets"]))
+        return rm_node(doc, w, args.force)
+    ws_mutate(args, fn)
+
+
+def rm_node(doc, n, force):
+    lv, parent, _ = find_node(doc, n["id"])
+    kids = count_nodes(n)
+    if kids and not force:
+        raise SystemExit("%s %s still has %d node(s) below it; pass --force to remove them too" % (lv, n["id"], kids))
+    (doc["workstreams"] if parent is None else parent["tasks" if lv == "task" else "items"]).remove(n)
+    return "removed %s %s (%d node(s) below)" % (lv, n["id"], kids)
+
+
+def cmd_node_rm(args):
+    def fn(doc):
+        _, _, n = find_node(doc, args.id)
+        return rm_node(doc, n, args.force) if n is not None else "removed 0"
     ws_mutate(args, fn)
 
 
@@ -794,106 +998,148 @@ def cmd_ws_repos(args):
     ws_mutate(args, fn)
 
 
-def cmd_ticket_add(args):
+def cmd_task_add(args):
     def fn(doc):
-        need_key(args.key)
-        if args.state:
-            need_state(args.state)
-        aliases = [a.strip() for a in (args.alias or []) if a.strip()]
-        w = find_ws(doc, args.ws)
-        if w is None:
-            raise SystemExit("no workstream %r (ws add it first)" % args.ws)
-        ow, t = find_ticket(doc, args.key)
+        i = need_id(args.id)
+        _, _, w = need_node(doc, args.ws, "workstream")
+        lv, par, t = find_node(doc, i)
         verb = "updated"
         if t is None:
             if not args.title:
-                raise SystemExit("ticket add: --title is required for a new ticket")
-            t = {"key": args.key, "title": args.title, "state": "queued", "aliases": [], "sessions": []}
-            names_free(doc, [args.key] + aliases)
-            w["tickets"].append(t)
+                raise SystemExit("task add: --title is required for a new task")
+            t = new_node(i, args.title, {"deliverables": [], "items": []})
+            apply_fields(doc, t, "task", args)
+            w["tasks"].append(t)
             verb = "added"
         else:
-            if ow is not w:
-                raise SystemExit("ticket %s already lives in workstream %s (use ticket set --ws to move it)"
-                                 % (t["key"], ow["key"]))
-            names_free(doc, aliases, mine=t)
-        if args.title:
-            t["title"] = args.title
-        if args.state:
-            t["state"] = args.state
-        for a in aliases:
-            uniq_add(t["aliases"], a)
-        for s in args.session or []:
-            uniq_add(t["sessions"], need_session(s))
-        return "%s ticket %s in %s" % (verb, t["key"], w["key"])
+            if lv != "task":
+                raise SystemExit("%s is already a %s" % (i, lv))
+            if par is not w:
+                raise SystemExit("task %s already lives in workstream %s (use set --parent to move it)" % (i, par["id"]))
+            apply_fields(doc, t, "task", args)
+        return "%s task %s in %s" % (verb, t["id"], w["id"])
     ws_mutate(args, fn)
 
 
-def _need_ticket(doc, key):
-    w, t = find_ticket(doc, key)
-    if t is None:
-        raise SystemExit("no ticket %r" % key)
-    return w, t
-
-
-def cmd_ticket_set(args):
+def cmd_item_add(args):
     def fn(doc):
-        w, t = _need_ticket(doc, args.key)
+        i = need_id(args.id)
+        _, _, t = need_node(doc, args.task, "task")
+        lv, par, it = find_node(doc, i)
+        verb = "updated"
+        if it is None:
+            if not args.title:
+                raise SystemExit("item add: --title is required for a new item")
+            it = new_node(i, args.title, {"deliverables": []})
+            apply_fields(doc, it, "item", args)
+            t["items"].append(it)
+            verb = "added"
+        else:
+            if lv != "item":
+                raise SystemExit("%s is already a %s" % (i, lv))
+            if par is not t:
+                raise SystemExit("item %s already lives in task %s (use set --parent to move it)" % (i, par["id"]))
+            apply_fields(doc, it, "item", args)
+        return "%s item %s in %s" % (verb, it["id"], t["id"])
+    ws_mutate(args, fn)
+
+
+def cmd_set(args):
+    def fn(doc):
+        lv, par, n = need_node(doc, args.id)
         if args.state:
             need_state(args.state)
-        if args.ws:
-            nw = find_ws(doc, args.ws)
-            if nw is None:
-                raise SystemExit("no workstream %r" % args.ws)
-            if nw is not w:
-                w["tickets"].remove(t)
-                nw["tickets"].append(t)
+        if args.parent:
+            if lv == "workstream":
+                raise SystemExit("a workstream has no parent")
+            want = "workstream" if lv == "task" else "task"
+            _, _, np = need_node(doc, args.parent, want)
+            if np is not par:
+                par["tasks" if lv == "task" else "items"].remove(n)
+                np["tasks" if lv == "task" else "items"].append(n)
+        for f in ("group", "doc"):
+            if getattr(args, f) is not None:
+                if lv != "workstream":
+                    raise SystemExit("--%s only applies to a workstream" % f)
+                n[f] = getattr(args, f)
         if args.title:
-            t["title"] = args.title
+            n["title"] = args.title
         if args.state:
-            t["state"] = args.state
-        return "set ticket %s" % t["key"]
+            n["state"] = args.state
+        return "set %s %s" % (lv, n["id"])
     ws_mutate(args, fn)
 
 
-def cmd_ticket_alias(args):
+def cmd_link(args):
     def fn(doc):
-        _, t = _need_ticket(doc, args.key)
-        alias = args.alias.strip()
-        if not alias:
-            raise SystemExit("empty alias")
+        lv, _, n = need_node(doc, args.id)
         if args.rm:
-            t["aliases"] = [a for a in t["aliases"] if norm_key(a) != norm_key(alias)]
-            return "removed alias %s from %s" % (alias, t["key"])
-        names_free(doc, [alias], mine=t)
-        uniq_add(t["aliases"], alias)
-        return "alias %s -> %s" % (alias, t["key"])
+            n["link"] = None
+            return "unlinked %s" % n["id"]
+        if not args.kind or not args.ref:
+            raise SystemExit("link: want KIND REF (or --rm)")
+        ln = need_link(lv, args.kind, args.ref)
+        names_free(doc, [ln["ref"]], mine=n)
+        n["link"] = ln
+        return "linked %s -> %s %s" % (n["id"], ln["kind"], ln["ref"])
     ws_mutate(args, fn)
 
 
-def cmd_ticket_own(args):
+def cmd_key(args):
     def fn(doc):
-        _, t = _need_ticket(doc, args.key)
+        _, _, n = need_node(doc, args.id)
+        k = need_key_text(args.key)
+        if args.rm:
+            n["keys"] = [x for x in n["keys"] if norm_key(x) != norm_key(k)]
+            return "removed key %s from %s" % (k, n["id"])
+        names_free(doc, [k], mine=n)
+        uniq_add(n["keys"], k, norm_key)
+        return "key %s -> %s" % (k, n["id"])
+    ws_mutate(args, fn)
+
+
+def cmd_own(args):
+    def fn(doc):
+        _, _, n = need_node(doc, args.id)
         need_session(args.owner)
         if args.rm:
-            t["sessions"] = [s for s in t["sessions"] if s != args.owner]
-            return "%s no longer owns %s" % (args.owner, t["key"])
-        uniq_add(t["sessions"], args.owner)
-        return "%s owns %s" % (args.owner, t["key"])
+            n["owners"] = [s for s in n["owners"] if s != args.owner]
+            return "%s no longer owns %s" % (args.owner, n["id"])
+        uniq_add(n["owners"], args.owner)
+        return "%s owns %s" % (args.owner, n["id"])
     ws_mutate(args, fn)
 
 
-def cmd_ticket_rm(args):
+def cmd_deliverable(args):
     def fn(doc):
-        w, t = find_ticket(doc, args.key)
-        if t is None:
-            return "removed 0"
-        w["tickets"].remove(t)
-        return "removed ticket %s" % t["key"]
+        lv, _, n = need_node(doc, args.id)
+        if lv == "workstream":
+            raise SystemExit("a workstream has no deliverables (put them on a task or item)")
+        ref = norm_pr(args.ref)
+        if args.dcmd == "rm":
+            n["deliverables"] = [d for d in n["deliverables"] if d["ref"] != ref]
+            return "removed deliverable %s from %s" % (ref, n["id"])
+        h = deliverable_holder(doc, ref)
+        if h is not None and h is not n:
+            raise SystemExit("%s is already a deliverable of %s" % (ref, h["id"]))
+        uniq_add(n["deliverables"], {"kind": "pr", "ref": ref}, lambda d: d["ref"])
+        return "deliverable %s -> %s" % (ref, n["id"])
     ws_mutate(args, fn)
 
 
-# ---------- D1b: `gh pr list` discovery (cached per repo, at most once per 10 minutes) ----------
+def cmd_keys(args):
+    """Every key and link ref -> the node it resolves to (what a PR title/ledger key is matched against)."""
+    doc = load_ws(project_name(args))
+    out = {}
+    for lv, _, n in walk(doc):
+        for k in n["keys"]:
+            out[norm_key(k)] = {"id": n["id"], "level": lv, "via": "key"}
+        if n["link"]:
+            out[norm_key(n["link"]["ref"])] = {"id": n["id"], "level": lv, "via": "link"}
+    print(json.dumps(out, indent=2, sort_keys=True))
+
+
+# ---------- `gh pr list` discovery (cached per repo, at most once per 10 minutes) ----------
 
 def list_ttl():
     return float(os.environ.get("CPZED_DELIVERABLES_LIST_TTL", "600"))
@@ -941,11 +1187,14 @@ def discover(repos, now, deadline):
     return out, errors, stamps
 
 
-# ---------- D1b: tree ----------
+# ---------- tree (schema tree-v2) ----------
 
-def pr_installed(item):
+def pr_installed(item, tracking=True):
+    """Last step done; with no deployed.json (install not tracked) the Merged step completes the PR."""
     steps = item.get("steps") or []
-    return bool(steps) and steps[-1].get("state") == "done"
+    if not steps:
+        return False
+    return steps[-1].get("state") == "done" if tracking else steps[-2].get("state") == "done"
 
 
 def rollup(done, total, state):
@@ -986,6 +1235,12 @@ def cmd_tree(args):
     for e in (read_json(ledger_path, {}) or {}).get("prs", []):
         if isinstance(e, dict) and isinstance(e.get("pr"), int):
             cand.setdefault((default_repo(), e["pr"]), "")
+    explicit = {}  # (repo, n) -> node holding it as an explicit deliverable
+    for _, _, n in walk(doc):
+        for dv in n.get("deliverables", []):
+            k = split_pr(dv["ref"])
+            explicit[k] = n
+            cand.setdefault(k, "")
     owners = {}    # (repo, n) -> {session}
     for m in mans:
         for i in m["items"]:
@@ -1009,14 +1264,10 @@ def cmd_tree(args):
         first = [s for s in scope if s in names]
         return first + sorted(names - set(first))
 
-    amap = {}
-    for w in doc["workstreams"]:
-        for t in w["tickets"]:
-            amap.setdefault(norm_key(t["key"]), (w, t))
-    for w in doc["workstreams"]:
-        for t in w["tickets"]:
-            for a in t["aliases"]:
-                amap.setdefault(norm_key(a), (w, t))
+    kmap = {}  # normalised key / link ref -> (level, node)
+    for lv, _, n in walk(doc):
+        for x in names_of(n):
+            kmap.setdefault(norm_key(x), (lv, n))
 
     titles = dict(cand)
     ledger_cache = {}
@@ -1029,19 +1280,24 @@ def cmd_tree(args):
         return ledger_cache[k[1]]
 
     def resolve(k):
-        """-> (ticket|None, key_text|None, source|None): alias-aware; falls back through the candidates."""
+        """-> (node|None, key_text|None, key_source|None, source|None, reason|None).
+        Order: 1 explicit deliverable, 2 ledger key, 3 title key (first hit wins); a key that names only a
+        workstream is not filed (reason)."""
         c = ticket_candidates(led_for(k), titles.get(k))
+        first = c[0] if c else (None, None)
+        if k in explicit:
+            return explicit[k], first[0], first[1], EXPLICIT, None
+        reason = None
         for raw, src in c:
-            hit = amap.get(norm_key(raw))
+            hit = kmap.get(norm_key(raw))
+            if hit and hit[0] != "workstream":
+                return hit[1], raw, src, src, None
             if hit:
-                return hit[1], raw, src
-        return None, (c[0][0] if c else None), (c[0][1] if c else None)
+                reason = "matches workstream %s only" % hit[1]["id"]
+        return None, first[0], first[1], None, reason
 
     mine = {k for k, ss in owners.items() if ss & set(scope)}
-    if args.all:
-        in_pr = set(cand)
-        in_tickets = None
-    else:
+    if not args.all:
         need_title = {k for k in mine if not titles.get(k)}
         if need_title:  # own PRs nobody listed: one fetch to learn their title (never forced)
             want = {}
@@ -1053,23 +1309,48 @@ def cmd_tree(args):
                 rec = (r0.get(pr_key(repo, n)) or {}).get("rec")
                 if rec:
                     titles[(repo, n)] = rec["title"]
-        in_tickets = {id(t) for w in doc["workstreams"] for t in w["tickets"]
-                      if set(t["sessions"]) & set(scope)}
-        for k in mine:
-            t, _, _ = resolve(k)
-            if t:
-                in_tickets.add(id(t))
-        in_pr = set(mine)
-        for k in cand:
-            t, _, _ = resolve(k)
-            if t and id(t) in in_tickets:
-                in_pr.add(k)
+
+    # which node each PR is a deliverable of
+    resolved = {k: resolve(k) for k in cand}
+    node_prs = {}  # id(node) -> [pr key]
+    for k, r in resolved.items():
+        if r[0] is not None:
+            node_prs.setdefault(id(r[0]), []).append(k)
+
+    # scope: a node is in scope when it (or a deliverable of it) is owned by a scoped session
+    def self_in(n):
+        return bool(set(n["owners"]) & set(scope)) or any(k in mine for k in node_prs.get(id(n), []))
+
+    include = {}  # id(node) -> "full" | "partial"
+    def mark(n, children, full):
+        mine_self = full or self_in(n)
+        sub = False
+        for c, kids in children:
+            sub = mark(c, kids, mine_self) or sub
+        if mine_self:
+            include[id(n)] = "full"
+        elif sub:
+            include[id(n)] = "partial"
+        return mine_self or sub
+    if not args.all:
+        for w in doc["workstreams"]:
+            mark(w, [(t, [(i, []) for i in t["items"]]) for t in w["tasks"]], False)
+
+    def shown(n):
+        return args.all or id(n) in include
+
+    in_pr = set(cand) if args.all else set(mine)
+    if not args.all:
+        for _, _, n in walk(doc):
+            if include.get(id(n)) == "full":
+                in_pr.update(node_prs.get(id(n), []))
 
     want = {}
     for repo, n in in_pr:
         want.setdefault(repo, set()).add(n)
     refs, ferrors = load_refs(want, {}, bool(args.refresh), now, dl)
     errors.update(ferrors)
+    tracking = deployed() is not None
 
     items = {}
     as_of = [now]
@@ -1089,63 +1370,71 @@ def cmd_tree(args):
         item = pr_item(ref, rec, False, [], err, title=titles.get(k))
         if rec:
             titles[k] = rec["title"]
-        t, raw, src = resolve(k)
-        item["ticket"] = t["key"] if t else raw
-        if src:
-            item["ticket_source"] = src
+        node, raw, kso, source, reason = resolve(k)
+        item["ticket"] = raw
+        if kso:
+            item["ticket_source"] = kso
         else:
             item.pop("ticket_source", None)
         item["owners"] = order(owners.get(k, ()))
         item["auto"] = not item["owners"]
+        item["node"] = node["id"] if node else None
+        if source:
+            item["source"] = source
+        if reason:
+            item["reason"] = reason
         if item.get("state") == "blocked" and rec and rec.get("state") == "CLOSED":
             item["counted"] = False
-        items[k] = (item, t)
+        items[k] = (item, node)
 
-    by_ticket = {}
-    unfiled = []
+    by_node, unfiled = {}, []
     for k in sorted(items):
-        item, t = items[k]
-        if t is None:
+        item, node = items[k]
+        if node is None:
             unfiled.append(item)
         else:
-            by_ticket.setdefault(id(t), []).append(item)
+            by_node.setdefault(id(node), []).append(item)
 
-    out_ws = []
-    for w in doc["workstreams"]:
-        tix = []
-        for t in w["tickets"]:
-            if in_tickets is not None and id(t) not in in_tickets:
-                continue
-            prs = by_ticket.get(id(t), [])
-            counted = [p for p in prs if p.get("counted", True)]
-            if counted:
-                done, total = sum(1 for p in counted if pr_installed(p)), len(counted)
-            else:
-                done, total = (1 if t.get("state") == "done" else 0), 1
-            prog, reason = rollup(done, total, t.get("state", "queued"))
-            own = set(t["sessions"])
-            for p in prs:
-                own |= set(p["owners"])
-            row = {"key": t["key"], "title": t.get("title", ""), "state": t.get("state", "queued"),
-                   "aliases": list(t["aliases"]), "owners": order(own), "progress": prog,
-                   "mismatch": bool(reason), "prs": prs}
-            if reason:
-                row["mismatch_reason"] = reason
-            tix.append(row)
-        if in_tickets is not None and not tix:
-            continue
-        done = sum(1 for r in tix if r["progress"]["total"] and r["progress"]["done"] == r["progress"]["total"])
-        partial = in_tickets is not None and len(tix) != len(w["tickets"])
-        prog, reason = rollup(done, len(tix), w.get("state", "queued"))
-        row = {"key": w["key"], "title": w.get("title", ""), "group": w.get("group") or "",
-               "state": w.get("state", "queued"), "doc": w.get("doc") or "", "progress": prog,
-               "mismatch": bool(reason) and not partial, "partial": partial, "tickets": tix}
+    def build(n, level, full_parent):
+        mode = "full" if args.all else include.get(id(n))
+        full = full_parent or mode == "full"
+        kids_src = n["tasks"] if level == "workstream" else n["items"] if level == "task" else []
+        kids_level = "task" if level == "workstream" else "item"
+        children = []
+        for c in kids_src:
+            if shown(c):
+                row = build(c, kids_level, full)
+                if row:
+                    children.append(row)
+        if not full and not children:
+            return None
+        partial = bool(not args.all and len(children) != len(kids_src))
+        prs = by_node.get(id(n), []) if (full or args.all) else []
+        counted = [p for p in prs if p.get("counted", True)]
+        units = [c["progress"]["total"] and c["progress"]["done"] == c["progress"]["total"] for c in children]
+        done = sum(1 for u in units if u) + sum(1 for p in counted if pr_installed(p, tracking))
+        total = len(children) + len(counted)
+        if not total:
+            done, total = (1 if n.get("state") == "done" else 0), 1
+        prog, reason = rollup(done, total, n.get("state", "queued"))
+        own = set(n["owners"])
+        for p in prs:
+            own |= set(p["owners"])
+        row = {"id": n["id"], "level": level, "title": n.get("title", ""), "state": n.get("state", "queued"),
+               "owners": order(own), "link": n["link"], "keys": list(n["keys"]), "progress": prog,
+               "mismatch": bool(reason) and not partial, "partial": partial,
+               "deliverables": prs, "children": children}
+        if level == "workstream":
+            row["group"] = n.get("group") or ""
+            row["doc"] = n.get("doc") or ""
         if reason and not partial:
             row["mismatch_reason"] = reason
-        out_ws.append(row)
+        return row
 
-    out = {"version": VERSION, "kind": "tree", "project": project, "as_of": iso(min(as_of)),
-           "stale": bool(errors), "scope": {"sessions": scope, "all": bool(args.all)},
+    out_ws = [r for r in (build(w, "workstream", False) for w in doc["workstreams"] if shown(w)) if r]
+    out = {"version": 2, "kind": "tree", "project": project, "as_of": iso(min(as_of)),
+           "stale": bool(errors), "install_tracking": tracking,
+           "scope": {"sessions": scope, "all": bool(args.all)},
            "workstreams": out_ws, "unfiled": unfiled}
     if errors:
         out["errors"] = errors
@@ -1175,8 +1464,17 @@ def main(argv=None):
     s.add_argument("--json", action="store_true")
     s.add_argument("--refresh", action="store_true")
     s.set_defaults(fn=cmd_status)
+
     def proj(p):
         p.add_argument("--project")
+
+    def node_flags(p):
+        p.add_argument("--title")
+        p.add_argument("--state")
+        p.add_argument("--key", action="append")
+        p.add_argument("--owner", action="append")
+        p.add_argument("--link", help="KIND:REF (workstream epic:KEY, task ticket:KEY, item sub-task:KEY)")
+        p.add_argument("--deliverable", action="append", help="a PR (n or owner/repo#n)")
 
     t = sub.add_parser("tree")
     proj(t)
@@ -1189,7 +1487,7 @@ def main(argv=None):
     w = sub.add_parser("ws").add_subparsers(dest="wcmd", required=True)
     x = w.add_parser("add")
     proj(x)
-    x.add_argument("key")
+    x.add_argument("id")
     x.add_argument("--title")
     x.add_argument("--group")
     x.add_argument("--state")
@@ -1197,7 +1495,7 @@ def main(argv=None):
     x.set_defaults(fn=cmd_ws_add)
     x = w.add_parser("rm")
     proj(x)
-    x.add_argument("key")
+    x.add_argument("id")
     x.add_argument("--force", action="store_true")
     x.set_defaults(fn=cmd_ws_rm)
     x = w.add_parser("list")
@@ -1208,39 +1506,62 @@ def main(argv=None):
     x.add_argument("repos", nargs="*")
     x.set_defaults(fn=cmd_ws_repos)
 
-    k = sub.add_parser("ticket").add_subparsers(dest="tcmd", required=True)
-    x = k.add_parser("add")
+    x = sub.add_parser("task").add_subparsers(dest="tcmd", required=True).add_parser("add")
     proj(x)
-    x.add_argument("key")
+    x.add_argument("id")
     x.add_argument("--ws", required=True)
+    node_flags(x)
+    x.set_defaults(fn=cmd_task_add)
+    x = sub.add_parser("item").add_subparsers(dest="icmd", required=True).add_parser("add")
+    proj(x)
+    x.add_argument("id")
+    x.add_argument("--task", required=True)
+    node_flags(x)
+    x.set_defaults(fn=cmd_item_add)
+
+    x = sub.add_parser("set")
+    proj(x)
+    x.add_argument("id")
     x.add_argument("--title")
     x.add_argument("--state")
-    x.add_argument("--alias", action="append")
-    x.add_argument("--session", action="append")
-    x.set_defaults(fn=cmd_ticket_add)
-    x = k.add_parser("set")
+    x.add_argument("--parent")
+    x.add_argument("--group")
+    x.add_argument("--doc")
+    x.set_defaults(fn=cmd_set)
+    x = sub.add_parser("link")
     proj(x)
-    x.add_argument("key")
-    x.add_argument("--title")
-    x.add_argument("--state")
-    x.add_argument("--ws")
-    x.set_defaults(fn=cmd_ticket_set)
-    x = k.add_parser("alias")
-    proj(x)
-    x.add_argument("key")
-    x.add_argument("alias")
+    x.add_argument("id")
+    x.add_argument("kind", nargs="?")
+    x.add_argument("ref", nargs="?")
     x.add_argument("--rm", action="store_true")
-    x.set_defaults(fn=cmd_ticket_alias)
-    x = k.add_parser("own")
+    x.set_defaults(fn=cmd_link)
+    x = sub.add_parser("key")
     proj(x)
+    x.add_argument("id")
     x.add_argument("key")
+    x.add_argument("--rm", action="store_true")
+    x.set_defaults(fn=cmd_key)
+    x = sub.add_parser("own")
+    proj(x)
+    x.add_argument("id")
     x.add_argument("owner")
     x.add_argument("--rm", action="store_true")
-    x.set_defaults(fn=cmd_ticket_own)
-    x = k.add_parser("rm")
+    x.set_defaults(fn=cmd_own)
+    d = sub.add_parser("deliverable").add_subparsers(dest="dcmd", required=True)
+    for name in ("add", "rm"):
+        x = d.add_parser(name)
+        proj(x)
+        x.add_argument("id")
+        x.add_argument("ref")
+        x.set_defaults(fn=cmd_deliverable)
+    x = sub.add_parser("node").add_subparsers(dest="ncmd", required=True).add_parser("rm")
     proj(x)
-    x.add_argument("key")
-    x.set_defaults(fn=cmd_ticket_rm)
+    x.add_argument("id")
+    x.add_argument("--force", action="store_true")
+    x.set_defaults(fn=cmd_node_rm)
+    x = sub.add_parser("keys")
+    proj(x)
+    x.set_defaults(fn=cmd_keys)
 
     args = ap.parse_args(argv)
     args.fn(args)
