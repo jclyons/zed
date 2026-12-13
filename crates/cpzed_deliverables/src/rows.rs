@@ -35,15 +35,24 @@ pub fn ticket_url(reference: &str) -> Option<String> {
 /// Only http(s) links are ever handed to the system opener (a collector or a hand-edited file
 /// must not be able to open `file:`, `javascript:` or app-scheme URLs).
 pub fn is_web_url(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
+    let lower = url.to_ascii_lowercase();
     (lower.starts_with("https://") || lower.starts_with("http://"))
-        && !url.chars().any(char::is_whitespace)
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// A doc path the workspace may open: absolute, no leading `-` or control characters, and the
+/// file exists. Anything else is shown as not openable.
+pub fn is_openable_doc(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.starts_with('-')
+        && !path.chars().any(char::is_control)
+        && std::path::Path::new(path).is_file()
 }
 
 /// What a click on a deliverable row opens: a doc its file, a PR its URL.
 pub fn deliverable_target(d: &Deliverable) -> Option<OpenTarget> {
     if d.is_doc() {
-        return (!d.r#ref.is_empty() && d.error.is_none())
+        return (d.error.is_none() && is_openable_doc(&d.r#ref))
             .then(|| OpenTarget::File(d.r#ref.clone()));
     }
     d.url
@@ -496,6 +505,15 @@ mod tests {
         ));
     }
 
+    /// A real file under the system temp dir (tests never touch the home directory).
+    pub(crate) fn temp_file(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("cpzed-d5-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join(name);
+        std::fs::write(&path, "# doc\n").expect("temp file");
+        path.to_string_lossy().into_owned()
+    }
+
     fn doc(kind: &str, reference: &str, url: Option<&str>, error: Option<&str>) -> Deliverable {
         let mut json = serde_json::json!({"kind": kind, "ref": reference, "title": "t"});
         if let Some(url) = url {
@@ -527,6 +545,9 @@ mod tests {
             "ftp://x/y",
             "https:// x",
             "//evil.example/x",
+            "https://x/y\nz",
+            "https://x/\u{7}y",
+            " https://x/y",
         ] {
             assert_eq!(
                 deliverable_target(&doc("pr", "o/r#2", Some(bad), None)),
@@ -535,11 +556,25 @@ mod tests {
             );
         }
         assert!(deliverable_target(&doc("pr", "o/r#2", Some("HTTP://x/y"), None)).is_some());
-        let file = doc("doc", "/tmp/design.md", None, None);
-        assert_eq!(
-            deliverable_target(&file),
-            Some(OpenTarget::File("/tmp/design.md".into()))
-        );
+        let path = temp_file("design.md");
+        let file = doc("doc", &path, None, None);
+        assert_eq!(deliverable_target(&file), Some(OpenTarget::File(path)));
+        // Not openable: missing file, relative path, leading "-", control characters, a directory.
+        let dir = std::env::temp_dir().to_string_lossy().into_owned();
+        for bad in [
+            "/definitely/not/here.md".to_string(),
+            "design.md".to_string(),
+            "-rf".to_string(),
+            "/tmp/a\nb.md".to_string(),
+            "./x.md".to_string(),
+            dir,
+        ] {
+            assert_eq!(
+                deliverable_target(&doc("doc", &bad, None, None)),
+                None,
+                "{bad:?}"
+            );
+        }
         // A missing doc has nothing to open.
         assert_eq!(
             deliverable_target(&doc("doc", "/tmp/x.md", None, Some("file missing"))),
@@ -565,12 +600,14 @@ mod tests {
 
     #[test]
     fn rows_carry_the_click_targets() {
+        let doc_path = temp_file("a.md");
         let tree = Tree::parse(
-            r#"{"version":2,"workstreams":[{"id":"w","level":"workstream","link":{"kind":"epic","ref":"CPZED-40"},
+            &r#"{"version":2,"workstreams":[{"id":"w","level":"workstream","link":{"kind":"epic","ref":"CPZED-40"},
               "children":[{"id":"t","level":"task","link":{"kind":"ticket","ref":"not a key"},
                 "deliverables":[
                   {"kind":"pr","ref":"o/r#5","url":"https://x/5","steps":[{"label":"Opened","state":"done"}]},
-                  {"kind":"doc","ref":"/d/a.md","title":"a.md"}],"children":[]}],"deliverables":[]}]}"#,
+                  {"kind":"doc","ref":"DOCPATH","title":"a.md"}],"children":[]}],"deliverables":[]}]}"#
+                .replace("DOCPATH", &doc_path),
         )
         .expect("parse");
         let rows = flatten(&tree, &all_keys(&tree));
@@ -589,7 +626,7 @@ mod tests {
         );
         assert!(
             matches!(&rows[3], Row::Deliverable { doc: true, target: Some(OpenTarget::File(p)), number, .. }
-            if p == "/d/a.md" && number == "a.md")
+            if *p == doc_path && number == "a.md")
         );
     }
 

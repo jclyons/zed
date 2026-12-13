@@ -764,8 +764,9 @@ def check_doc(doc, path, dup_keys=True, writing=False):
             if d["kind"] == "pr":
                 need(re.fullmatch(r"[\w.-]+/[\w.-]+#\d+", d["ref"]) is not None,
                      "%s: bad PR ref %r (want owner/repo#N)" % (where, d["ref"]))
-        names = [norm_key(x) for x in n.get("keys", [])] + ([norm_key(ln["ref"])] if ln else [])
-        for x in names if dup_keys else ():
+        # a node's own key and its own link ref may match: they count once. Only repeats ACROSS nodes are duplicates.
+        names = {norm_key(x) for x in n.get("keys", [])} | ({norm_key(ln["ref"])} if ln else set())
+        for x in sorted(names) if dup_keys else ():
             need(x not in names_seen, "duplicate key %r (on %s and %s)" % (x, names_seen.get(x), i))
             names_seen[x] = i
         need(isinstance(n.get("doc", ""), str), "%s: doc is not a string" % where)
@@ -979,8 +980,8 @@ def apply_fields(doc, n, level, args):
         link = need_link(level, kind, ref)
     refs = [norm_deliverable(r) for r in (args.deliverable or [])]
     names_free(doc, keys + ([link["ref"]] if link else []), mine=n)
-    if len({norm_key(x) for x in keys + ([link["ref"]] if link else [])}) != len(keys) + (1 if link else 0):
-        raise SystemExit("a key or link is repeated")
+    if len({norm_key(x) for x in keys}) != len(keys):
+        raise SystemExit("a key is repeated")
     for k, r in refs:
         h = deliverable_holder(doc, r, k)
         if h is not None and h is not n:
@@ -1184,8 +1185,6 @@ def cmd_link(args):
             raise SystemExit("link: want KIND REF (or --rm)")
         ln = need_link(lv, args.kind, args.ref)
         names_free(doc, [ln["ref"]], mine=n)
-        if norm_key(ln["ref"]) in {norm_key(x) for x in n["keys"]}:
-            raise SystemExit("%r is already a key of %s" % (ln["ref"], n["id"]))
         n["link"] = ln
         return "linked %s -> %s %s" % (n["id"], ln["kind"], ln["ref"])
     ws_mutate(args, fn, repair=bool(args.rm))
@@ -1199,8 +1198,6 @@ def cmd_key(args):
             n["keys"] = [x for x in n["keys"] if norm_key(x) != norm_key(k)]
             return "removed key %s from %s" % (k, n["id"])
         names_free(doc, [k], mine=n)
-        if n.get("link") and norm_key(n["link"]["ref"]) == norm_key(k):
-            raise SystemExit("%r is already the link of %s" % (k, n["id"]))
         uniq_add(n["keys"], k, norm_key)
         return "key %s -> %s" % (k, n["id"])
     ws_mutate(args, fn, repair=bool(args.rm))

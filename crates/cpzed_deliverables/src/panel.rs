@@ -227,7 +227,7 @@ impl DeliverablesPanel {
         match target {
             OpenTarget::Url(url) if rows::is_web_url(url) => cx.open_url(url),
             OpenTarget::Url(_) => {}
-            OpenTarget::File(path) => {
+            OpenTarget::File(path) if rows::is_openable_doc(path) => {
                 if let Some(workspace) = self.workspace.as_ref().and_then(|w| w.upgrade()) {
                     let path = std::path::PathBuf::from(path);
                     workspace.update(cx, |workspace, cx| {
@@ -237,6 +237,7 @@ impl DeliverablesPanel {
                     });
                 }
             }
+            OpenTarget::File(_) => {}
         }
     }
 
@@ -390,7 +391,8 @@ const STATE_WIDTH: f32 = 52.;
 const COUNT_WIDTH: f32 = 30.;
 /// PR rows carry more on the left (chevron, glyph), so their step column is narrower.
 const PR_STEP_WIDTH: f32 = 40.;
-const TITLE_MIN_WIDTH: f32 = 40.;
+/// About 10 characters of title at the small label size, even at 240 px: the state word gives way first.
+const TITLE_MIN_WIDTH: f32 = 80.;
 const LINK_MAX_WIDTH: f32 = 96.;
 const OWNER_MAX_WIDTH: f32 = 110.;
 const CHIP_MIN_WIDTH: f32 = 28.;
@@ -588,19 +590,28 @@ impl DeliverablesPanel {
                             )
                             .child(
                                 h_flex()
-                                    .flex_none()
+                                    .flex_shrink(1.)
+                                    .min_w_0()
                                     .gap_1()
                                     .child(
-                                        div().w(px(STATE_WIDTH)).child(
-                                            Label::new(state_text)
-                                                .size(LabelSize::XSmall)
-                                                .color(Color::Custom(color)),
-                                        ),
+                                        // Gives way first (down to nothing) when the panel is narrow.
+                                        div()
+                                            .w(px(STATE_WIDTH))
+                                            .flex_shrink(1.)
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .child(
+                                                Label::new(state_text)
+                                                    .size(LabelSize::XSmall)
+                                                    .color(Color::Custom(color))
+                                                    .truncate(),
+                                            ),
                                     )
-                                    .child(bar(&progress, color, cx))
+                                    .child(bar(&progress, color, cx).flex_none())
                                     .child(
                                         div()
                                             .w(px(COUNT_WIDTH))
+                                            .flex_none()
                                             .debug_selector(|| format!("count-{index}"))
                                             .child(
                                                 Label::new(progress_text(&progress))
@@ -780,12 +791,15 @@ impl DeliverablesPanel {
                     )
                     .child(
                         h_flex()
-                            .flex_none()
+                            .flex_shrink(1.)
+                            .min_w_0()
                             .gap_1()
                             .child(
                                 div()
                                     .id(SharedString::from(format!("step-text-{index}")))
                                     .w(px(PR_STEP_WIDTH))
+                                    .flex_shrink(1.)
+                                    .min_w_0()
                                     .overflow_hidden()
                                     .tooltip(Tooltip::text(step_tip))
                                     .child(
@@ -795,10 +809,11 @@ impl DeliverablesPanel {
                                             .truncate(),
                                     ),
                             )
-                            .child(bar(&progress, color, cx))
+                            .child(bar(&progress, color, cx).flex_none())
                             .child(
                                 div()
                                     .w(px(COUNT_WIDTH))
+                                    .flex_none()
                                     .debug_selector(|| format!("count-{index}"))
                                     .child(
                                         Label::new(progress_text(&progress))
@@ -1764,8 +1779,21 @@ mod tests {
            "url":"https://github.com/jclyons/zed/pull/7","progress":{"done":5,"total":6},"state":"active",
            "steps":[{"label":"Opened","state":"done"},{"label":"Merged","state":"done"},
                     {"label":"Installed ?","state":"unknown"}]},
-          {"kind":"doc","ref":"/tmp/d5-doc.md","title":"d5-doc.md","progress":{"done":1,"total":2},"state":"active","steps":[]}],
+          {"kind":"doc","ref":"DOCPATH","title":"d5-doc.md","progress":{"done":1,"total":2},"state":"active","steps":[]}],
          "children":[]}]}],"unfiled":[]}"#;
+
+    /// A real doc file under the system temp dir (no home directory involved).
+    fn d5_doc() -> String {
+        let dir = std::env::temp_dir().join(format!("cpzed-d5-panel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("d5-doc.md");
+        std::fs::write(&path, "# doc\n").expect("temp file");
+        path.to_string_lossy().into_owned()
+    }
+
+    fn d5_tree() -> String {
+        D5_TREE.replace("DOCPATH", &d5_doc())
+    }
 
     /// Opens everything and records what a click opens (no browser, no workspace).
     fn d5_panel(
@@ -1775,7 +1803,7 @@ mod tests {
         Arc<std::sync::Mutex<Vec<OpenTarget>>>,
         &mut gpui::VisualTestContext,
     ) {
-        let (store, _, _) = setup(cx, |_| Ok(D5_TREE.to_string()));
+        let (store, _, _) = setup(cx, |_| Ok(d5_tree()));
         let (panel, cx) =
             cx.add_window_view(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
         let opened: Arc<std::sync::Mutex<Vec<OpenTarget>>> = Default::default();
@@ -1833,7 +1861,7 @@ mod tests {
             *opened.lock().unwrap(),
             [
                 OpenTarget::Url("https://github.com/jclyons/zed/pull/7".into()),
-                OpenTarget::File("/tmp/d5-doc.md".into()),
+                OpenTarget::File(d5_doc()),
             ],
             "the chip's ref is not a Jira key, so it has no target"
         );
@@ -1844,7 +1872,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let (store, _, _) = setup(cx, |_| {
-            Ok(D5_TREE.replace("not-a-jira-key-just-long-text", "CPZED-40"))
+            Ok(d5_tree().replace("not-a-jira-key-just-long-text", "CPZED-40"))
         });
         let (panel, cx) =
             cx.add_window_view(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
@@ -1960,7 +1988,7 @@ mod tests {
     async fn pinned_stays_on_its_thread_and_following_switches_with_the_selection(
         cx: &mut TestAppContext,
     ) {
-        let (store, _, _, log) = setup_logged(cx, |_| Ok(D5_TREE.to_string()));
+        let (store, _, _, log) = setup_logged(cx, |_| Ok(d5_tree()));
         let (panel, cx) =
             cx.add_window_view(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
         panel.update_in(cx, |panel, window, cx| {
