@@ -3912,6 +3912,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "cpzed_deliverables"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures 0.3.34",
+ "gpui",
+ "log",
+ "serde",
+ "serde_json",
+ "settings",
+ "smol",
+ "theme",
+ "theme_settings",
+ "ui",
+ "util",
+ "workspace",
+]
+
+[[package]]
 name = "cpzed_hierarchy"
 version = "0.1.0"
 dependencies = [
@@ -22581,6 +22600,7 @@ dependencies = [
  "copilot",
  "copilot_chat",
  "copilot_ui",
+ "cpzed_deliverables",
  "cpzed_hierarchy",
  "crashes",
  "dap_adapters",
