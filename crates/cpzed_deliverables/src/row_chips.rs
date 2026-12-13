@@ -130,6 +130,12 @@ pub(crate) fn chips_running(cx: &App) -> bool {
         .is_some_and(|flag| flag.0.load(Ordering::SeqCst))
 }
 
+/// Test helper: pretend a row-chip run is (or is no longer) in flight.
+#[cfg(test)]
+pub(crate) fn hold_chips_running(cx: &mut App, on: bool) {
+    busy_flag(cx).store(on, Ordering::SeqCst);
+}
+
 /// Says whether a sidebar currently wants chips: `None` = that sidebar is gone,
 /// `Some(false)` = hidden or the setting is off.
 pub type ActiveSource = Box<dyn Fn(&App) -> Option<bool>>;
@@ -141,6 +147,8 @@ pub struct RowChipStore {
     /// Attach ids rows asked for, with when they last drew.
     wanted: RefCell<BTreeMap<String, Instant>>,
     sources: Vec<ActiveSource>,
+    /// Result of the last poll's sources: `None` until the first poll.
+    active: Option<bool>,
     last_run: Option<Instant>,
     run: Option<Task<()>>,
     /// Held so the periodic check lives as long as the store.
@@ -189,6 +197,7 @@ impl RowChipStore {
                 chips: BTreeMap::new(),
                 wanted: RefCell::new(BTreeMap::new()),
                 sources: Vec::new(),
+                active: None,
                 last_run: None,
                 run: None,
                 _ticker: ticker,
@@ -215,6 +224,12 @@ impl RowChipStore {
         self.chips.get(id).cloned()
     }
 
+    /// False once a poll found every sidebar hidden or the setting off (rows then show
+    /// no chip and register nothing). True before the first poll.
+    pub fn is_enabled(&self) -> bool {
+        self.active != Some(false)
+    }
+
     pub fn is_running(&self) -> bool {
         self.run.is_some()
     }
@@ -229,7 +244,12 @@ impl RowChipStore {
     /// rows were drawn recently, the 60 s floor passed, and no other collector runs.
     pub fn poll(&mut self, cx: &mut Context<Self>) {
         self.sources.retain(|source| source(cx).is_some());
-        if !self.sources.iter().any(|source| source(cx) == Some(true)) {
+        let active = self.sources.iter().any(|source| source(cx) == Some(true));
+        if self.active != Some(active) {
+            self.active = Some(active);
+            cx.notify();
+        }
+        if !active {
             return;
         }
         if self.run.is_some()
@@ -265,8 +285,11 @@ impl RowChipStore {
             busy.store(false, Ordering::SeqCst);
             this.update(cx, |this, cx| {
                 this.run = None;
-                // Fail quiet: an error leaves no chips rather than stale ones.
-                this.chips = result.unwrap_or_default();
+                // Fail quiet = no change: only a successful run replaces the chips, so a
+                // transient collector timeout never flickers them off.
+                if let Ok(chips) = result {
+                    this.chips = chips;
+                }
                 cx.notify();
             })
             .ok();
@@ -480,15 +503,25 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn a_failure_after_a_success_drops_the_old_chips(cx: &mut TestAppContext) {
+    async fn a_failure_after_a_success_keeps_the_last_good_chips(cx: &mut TestAppContext) {
         let rig = rig(cx, Ok(REPLY.to_string()));
         rig.draw(cx, &ROWS);
         rig.poll(cx);
         assert!(rig.draw(cx, &ROWS)[0].is_some());
-        // Swap in a failing provider via a fresh store state: same store, new reply.
         rig.store.update(cx, |store, _| {
             store.provider =
                 Arc::new(|_: &[String]| Box::pin(async { Err(RunError::Failed("boom".into())) }));
+        });
+        rig.advance(cx, 61);
+        rig.draw(cx, &ROWS);
+        rig.poll(cx);
+        let chips = rig.draw(cx, &ROWS);
+        assert_eq!(chips[0].as_ref().map(|c| c.text.as_str()), Some("d7 +2"));
+        // A later SUCCESSFUL run that says the session owns nothing drops the chip.
+        rig.store.update(cx, |store, _| {
+            store.provider = Arc::new(|_: &[String]| {
+                Box::pin(async { Ok(r#"{"version": 2, "workstreams": []}"#.to_string()) })
+            });
         });
         rig.advance(cx, 61);
         rig.draw(cx, &ROWS);

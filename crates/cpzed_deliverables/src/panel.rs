@@ -1169,6 +1169,40 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn starts_deferred_by_a_chip_run_are_all_kept_and_run_afterwards(
+        cx: &mut TestAppContext,
+    ) {
+        let (store, calls, clock, log) = setup_logged(cx, |_| Ok(THREAD_FIXTURE.to_string()));
+        let (one, cx) =
+            cx.add_window_view(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
+        one.update(cx, |panel, cx| {
+            panel.show_thread("A".into(), ids(&["a"]), cx)
+        });
+        let two =
+            cx.new_window_entity(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
+        two.update(cx, |panel, cx| {
+            panel.show_thread("B".into(), ids(&["b"]), cx)
+        });
+        // Both panels become visible while a row-chip run is in flight.
+        cx.update(|_, cx| crate::row_chips::hold_chips_running(cx, true));
+        one.update_in(cx, |panel, window, cx| panel.set_active(true, window, cx));
+        two.update_in(cx, |panel, window, cx| panel.set_active(true, window, cx));
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "ran during a chip run");
+        cx.update(|_, cx| crate::row_chips::hold_chips_running(cx, false));
+        clock.advance(cx, 2);
+        let asked: Vec<Vec<String>> = log.lock().unwrap().clone();
+        assert!(
+            asked.contains(&ids(&["a"])),
+            "first deferred start lost: {asked:?}"
+        );
+        assert!(
+            asked.contains(&ids(&["b"])),
+            "second deferred start lost: {asked:?}"
+        );
+    }
+
+    #[gpui::test]
     async fn a_row_shared_by_two_sub_threads_shows_once_with_both_owners(cx: &mut TestAppContext) {
         let (store, _, _) = setup(cx, |_| Ok(THREAD_FIXTURE.to_string()));
         let (panel, cx) =

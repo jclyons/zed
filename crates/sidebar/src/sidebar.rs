@@ -1064,20 +1064,7 @@ impl Sidebar {
             cx.observe(&restore, |_, _, cx| cx.notify()).detach();
         }
 
-        // D7: the task chip store; this sidebar wants chips while it is open and
-        // `deliverables.row_chip` is on.
-        let chips = cpzed_deliverables::RowChipStore::global(cx);
-        let weak_multi_workspace = multi_workspace.downgrade();
-        chips.update(cx, |store, _| {
-            store.add_source(Box::new(move |cx| {
-                let multi_workspace = weak_multi_workspace.upgrade()?;
-                Some(
-                    multi_workspace.read(cx).sidebar_open()
-                        && agent_ui::lifecycle_config::settings(cx).deliverables_row_chip,
-                )
-            }));
-        });
-        cx.observe(&chips, |_, _, cx| cx.notify()).detach();
+        badges_ui::init_task_chips(&multi_workspace, cx);
 
         let channels_with_threads = channels_with_threads(cx);
         cx.spawn(async move |this, cx| {
@@ -6895,23 +6882,6 @@ impl Sidebar {
             .into_any_element()
     }
 
-    /// D7: the task chip of a terminal row, from the row's saved
-    /// `claude attach <id>`. Plain terminals, ssh attaches and a turned-off setting
-    /// have none. Drawing the row also tells the store this id is on screen.
-    fn task_chip(&self, id: TerminalId, cx: &App) -> Option<cpzed_deliverables::RowChip> {
-        if !agent_ui::lifecycle_config::settings(cx).deliverables_row_chip {
-            return None;
-        }
-        let command = TerminalRestoreStore::try_global(cx)?
-            .read(cx)
-            .state(&id.to_key_string())
-            .init_command?;
-        let attach = agent_ui::terminal_restore::attach_target(&command)?;
-        cpzed_deliverables::RowChipStore::try_global(cx)?
-            .read(cx)
-            .chip_for(attach)
-    }
-
     fn render_terminal(
         &self,
         ix: usize,
@@ -6973,9 +6943,7 @@ impl Sidebar {
             .row_layout
             .get(&hierarchy_ui::terminal_key(terminal.metadata.terminal_id))
             .map_or(0, |layout| layout.child_count);
-        // D7: the task chip of this row's `claude attach <id>` session (none for plain
-        // terminals and ssh attaches), only when `deliverables.row_chip` is on.
-        let task_chip = self.task_chip(terminal.metadata.terminal_id, cx);
+        let task_chip = badges_ui::task_chip(terminal.metadata.terminal_id, cx);
         let trailing = badges_ui::render_trailing(
             &badges_ui::TrailingRow {
                 task: task_chip.as_ref(),

@@ -92,8 +92,9 @@ pub struct DeliverablesStore {
     rendered: bool,
     run: Option<Task<()>>,
     ticker: Option<Task<()>>,
-    /// A start deferred because a row-chip run was in flight.
-    ticker_retry: Option<Task<()>>,
+    /// Starts deferred because a row-chip run was in flight (coalesced, none dropped).
+    deferred: Vec<(Trigger, Option<Scope>)>,
+    retry: Option<Task<()>>,
 }
 
 struct GlobalStore(Entity<DeliverablesStore>);
@@ -132,7 +133,8 @@ impl DeliverablesStore {
             rendered: false,
             run: None,
             ticker: None,
-            ticker_retry: None,
+            deferred: Vec::new(),
+            retry: None,
         });
         cx.set_global(GlobalStore(store.clone()));
         store
@@ -273,12 +275,22 @@ impl DeliverablesStore {
         }
         // One collector run at a time app-wide: a row-chip run in flight goes first.
         if crate::row_chips::chips_running(cx) {
-            let retry = only.clone();
-            self.ticker_retry = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                this.update(cx, |this, cx| this.start_run(trigger, retry, cx))
+            let entry = (trigger, only);
+            if !self.deferred.contains(&entry) {
+                self.deferred.push(entry);
+            }
+            if self.retry.is_none() {
+                self.retry = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    this.update(cx, |this, cx| {
+                        this.retry = None;
+                        for (trigger, only) in std::mem::take(&mut this.deferred) {
+                            this.start_run(trigger, only, cx);
+                        }
+                    })
                     .ok();
-            }));
+                }));
+            }
             return;
         }
         let now = (self.clock)();

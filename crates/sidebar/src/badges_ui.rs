@@ -7,6 +7,44 @@ use gpui::{AnyElement, App, Hsla, IntoElement, ParentElement, SharedString, Styl
 use theme::{ActiveTheme as _, StatusColors, ThemeColors};
 use ui::{Tooltip, prelude::*};
 
+/// D7: this sidebar wants task chips while it is open and `deliverables.row_chip`
+/// is on; repaints `cx`'s entity when the chips change.
+pub(crate) fn init_task_chips<T: 'static>(
+    multi_workspace: &gpui::Entity<workspace::MultiWorkspace>,
+    cx: &mut gpui::Context<T>,
+) {
+    let chips = cpzed_deliverables::RowChipStore::global(cx);
+    let weak = multi_workspace.downgrade();
+    chips.update(cx, |store, _| {
+        store.add_source(Box::new(move |cx| {
+            let multi_workspace = weak.upgrade()?;
+            Some(
+                multi_workspace.read(cx).sidebar_open()
+                    && agent_ui::lifecycle_config::settings(cx).deliverables_row_chip,
+            )
+        }));
+    });
+    cx.observe(&chips, |_, _, cx| cx.notify()).detach();
+}
+
+/// D7: the task chip of a terminal row, from the row's saved `claude attach <id>`.
+/// Plain terminals, ssh attaches and a turned-off setting have none. The setting is
+/// read by the store's own poll (not per row per render). Drawing a row also tells
+/// the store its id is on screen.
+pub(crate) fn task_chip(id: agent_ui::TerminalId, cx: &App) -> Option<cpzed_deliverables::RowChip> {
+    let store = cpzed_deliverables::RowChipStore::try_global(cx)?;
+    let store = store.read(cx);
+    if !store.is_enabled() {
+        return None;
+    }
+    let command = agent_ui::terminal_restore_store::TerminalRestoreStore::try_global(cx)?
+        .read(cx)
+        .state(&id.to_key_string())
+        .init_command?;
+    let attach = agent_ui::terminal_restore::attach_target(&command)?;
+    store.chip_for(attach)
+}
+
 /// Same cap as `cli::MAX_BADGES` (the CLI validates; this guards a hand-edited store).
 pub(crate) const MAX_CHIPS: usize = 4;
 
@@ -187,7 +225,7 @@ fn chip(text: SharedString, kind: ChipKind, cx: &App) -> AnyElement {
 }
 
 /// The task chip: a normal chip with a tooltip naming the nodes.
-fn task_chip(text: String, tooltip: String, cx: &App) -> AnyElement {
+fn task_chip_element(text: String, tooltip: String, cx: &App) -> AnyElement {
     let colors = cx.theme().colors();
     div()
         .id("task-chip")
@@ -345,7 +383,7 @@ pub(crate) fn render_trailing(row: &TrailingRow<'_>, cx: &App) -> Option<AnyElem
             .children(parts.into_iter().filter_map(|part| {
                 match part {
                     Part::Chip(text) => Some(chip(text.clone().into(), ChipKind::of(&text), cx)),
-                    Part::Task(text, tooltip) => Some(task_chip(text, tooltip, cx)),
+                    Part::Task(text, tooltip) => Some(task_chip_element(text, tooltip, cx)),
                     Part::ChildCount(count) => Some(child_count_chip(count, cx)),
                     Part::Pending(count) => pending_badge(count, cx),
                     Part::Glyph(glyph) => Some(
