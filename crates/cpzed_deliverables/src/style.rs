@@ -11,8 +11,6 @@ use crate::model::{NodeState, StepState};
 
 /// Minimum contrast of chip text over its own fill (WCAG AA, normal text).
 pub const TEXT_CONTRAST: f32 = 4.5;
-/// Minimum contrast of a glyph or bar fill over the panel (WCAG non-text).
-pub const EDGE_CONTRAST: f32 = 3.0;
 
 fn channel(value: f32) -> f32 {
     if value <= 0.03928 {
@@ -47,7 +45,8 @@ pub fn readable(fg: Hsla, bg: Hsla, base: Hsla, toward: Hsla, min: f32) -> Hsla 
     color
 }
 
-/// Glyph / bar color of a node state, readable on the panel background.
+/// Color of a node state (word, glyph and bar): 4.5:1 on the panel, because the
+/// state word is text.
 pub fn node_state_color(state: NodeState, status: &StatusColors, colors: &ThemeColors) -> Hsla {
     let raw = match state {
         NodeState::Done => status.success,
@@ -85,7 +84,7 @@ fn on_panel(raw: Hsla, colors: &ThemeColors) -> Hsla {
         gpui::transparent_black(),
         colors.panel_background,
         colors.text,
-        EDGE_CONTRAST,
+        TEXT_CONTRAST,
     )
 }
 
@@ -182,7 +181,7 @@ mod tests {
                     gpui::transparent_black(),
                     panel,
                 );
-                assert!(c >= EDGE_CONTRAST, "{name} node {state:?} {c}");
+                assert!(c >= TEXT_CONTRAST, "{name} node {state:?} {c}");
             }
             for state in STEP_STATES {
                 let c = contrast(
@@ -190,14 +189,14 @@ mod tests {
                     gpui::transparent_black(),
                     panel,
                 );
-                assert!(c >= EDGE_CONTRAST, "{name} step {state:?} {c}");
+                assert!(c >= TEXT_CONTRAST, "{name} step {state:?} {c}");
             }
             for (what, color) in [
                 ("mismatch", mismatch_color(&status, colors)),
                 ("error", error_color(&status, colors)),
             ] {
                 let c = contrast(color, gpui::transparent_black(), panel);
-                assert!(c >= EDGE_CONTRAST, "{name} {what} {c}");
+                assert!(c >= TEXT_CONTRAST, "{name} {what} {c}");
             }
             let text = contrast(chip_text(colors), chip_fill(colors), panel);
             assert!(text >= TEXT_CONTRAST, "{name} chip text {text}");
@@ -209,7 +208,7 @@ mod tests {
         for (name, colors, status) in bundled_themes() {
             let raw = status.success;
             let c = contrast(raw, gpui::transparent_black(), colors.panel_background);
-            if c >= EDGE_CONTRAST {
+            if c >= TEXT_CONTRAST {
                 assert_eq!(
                     node_state_color(NodeState::Done, &status, &colors),
                     raw,

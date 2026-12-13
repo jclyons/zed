@@ -53,6 +53,11 @@ pub enum Row {
     Empty,
 }
 
+/// Owner chips collapse to the first owner plus a `+N` count.
+pub fn collapse_owners(owners: &[String]) -> (Option<String>, usize) {
+    (owners.first().cloned(), owners.len().saturating_sub(1))
+}
+
 pub const UNFILED_KEY: &str = "\u{0}unfiled";
 
 pub fn header_notes(tree: &Tree, last_refresh_failed: bool) -> HeaderNotes {
@@ -328,6 +333,14 @@ mod tests {
             panic!()
         };
         assert!(mismatch.as_deref().is_some_and(|text| !text.is_empty()));
+    }
+
+    #[test]
+    fn owners_collapse_to_the_first_plus_a_count() {
+        let owners = |n: usize| (0..n).map(|i| format!("o{i}")).collect::<Vec<_>>();
+        assert_eq!(collapse_owners(&owners(0)), (None, 0));
+        assert_eq!(collapse_owners(&owners(1)), (Some("o0".into()), 0));
+        assert_eq!(collapse_owners(&owners(3)), (Some("o0".into()), 2));
     }
 
     #[test]

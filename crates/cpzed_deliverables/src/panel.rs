@@ -1,7 +1,6 @@
 //! CPZed: the Deliverables dock panel (Workstreams view).
 
 use std::collections::HashSet;
-use std::sync::Arc;
 
 use gpui::{
     Action, App, AsyncWindowContext, Context, Entity, EventEmitter, FocusHandle, Focusable,
@@ -169,6 +168,13 @@ impl Panel for DeliverablesPanel {
     }
 }
 
+/// Fixed widths of the always-visible right side of a node row, and the title floor.
+const STATE_WIDTH: f32 = 52.;
+const COUNT_WIDTH: f32 = 30.;
+const TITLE_MIN_WIDTH: f32 = 40.;
+const LINK_MAX_WIDTH: f32 = 96.;
+const OWNER_MAX_WIDTH: f32 = 110.;
+
 fn progress_text(progress: &Progress) -> SharedString {
     progress.label().into()
 }
@@ -211,7 +217,7 @@ fn chip(text: impl Into<SharedString>, cx: &App) -> gpui::Div {
 fn bar(progress: &Progress, color: gpui::Hsla, cx: &App) -> gpui::Div {
     let colors = cx.theme().colors();
     div()
-        .w(px(48.))
+        .w(px(36.))
         .h(px(6.))
         .rounded_full()
         .bg(colors.element_background)
@@ -248,61 +254,129 @@ impl DeliverablesPanel {
             } => {
                 let (glyph, state_text) = node_glyph(state);
                 let color = style::node_state_color(state, status, colors);
-                h_flex()
+                let warn = style::mismatch_color(status, colors);
+                let (first_owner, more_owners) = rows::collapse_owners(&owners);
+                let has_chips = link.is_some() || first_owner.is_some() || partial;
+                let has_second_line = has_chips || mismatch.is_some();
+                let indent = px(8. + depth as f32 * 14.);
+                v_flex()
                     .id(SharedString::from(format!("node-{index}")))
                     .w_full()
-                    .gap_1p5()
+                    .min_w_0()
                     .py_0p5()
-                    .pl(px(8. + depth as f32 * 14.))
+                    .pl(indent)
                     .pr_2()
+                    .overflow_hidden()
                     .when(expandable, |this| this.cursor_pointer())
                     .hover(|style| style.bg(colors.element_hover))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle(&key, cx)))
                     .child(
-                        Icon::new(if expanded {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        })
-                        .size(IconSize::XSmall)
-                        .color(if expandable {
-                            Color::Muted
-                        } else {
-                            Color::Custom(gpui::transparent_black())
-                        }),
+                        // Line 1: [chevron][glyph] title ........ [state][bar][n/m].
+                        // The right side is fixed width and never shrinks; the title
+                        // keeps a minimum width and truncates with an ellipsis.
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_1p5()
+                            .child(
+                                Icon::new(if expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .size(IconSize::XSmall)
+                                .color(if expandable {
+                                    Color::Muted
+                                } else {
+                                    Color::Custom(gpui::transparent_black())
+                                }),
+                            )
+                            .child(
+                                Icon::new(glyph)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Custom(color)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(TITLE_MIN_WIDTH))
+                                    .debug_selector(|| format!("title-{index}"))
+                                    .overflow_hidden()
+                                    .child(Label::new(title).size(LabelSize::Small).truncate()),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_none()
+                                    .gap_1()
+                                    .child(
+                                        div().w(px(STATE_WIDTH)).child(
+                                            Label::new(state_text)
+                                                .size(LabelSize::XSmall)
+                                                .color(Color::Custom(color)),
+                                        ),
+                                    )
+                                    .child(bar(&progress, color, cx))
+                                    .child(
+                                        div()
+                                            .w(px(COUNT_WIDTH))
+                                            .debug_selector(|| format!("count-{index}"))
+                                            .child(
+                                                Label::new(progress_text(&progress))
+                                                    .size(LabelSize::XSmall),
+                                            ),
+                                    ),
+                            ),
                     )
-                    .child(
-                        Icon::new(glyph)
-                            .size(IconSize::XSmall)
-                            .color(Color::Custom(color)),
-                    )
-                    .child(Label::new(title).size(LabelSize::Small).truncate().flex_1())
-                    .child(
-                        Label::new(state_text)
-                            .size(LabelSize::XSmall)
-                            .color(Color::Custom(color)),
-                    )
-                    .when_some(link, |this, link| this.child(chip(link, cx)))
-                    .children(owners.into_iter().map(|owner| chip(owner, cx)))
-                    .when(partial, |this| this.child(chip("partial", cx)))
-                    .when_some(mismatch, |this, reason| {
+                    .when(has_second_line, |this| {
+                        // Line 2: chips and the mismatch (glyph + text, full text in a tooltip).
                         this.child(
                             h_flex()
-                                .gap_0p5()
-                                .child(
-                                    Icon::new(IconName::Warning).size(IconSize::XSmall).color(
-                                        Color::Custom(style::mismatch_color(status, colors)),
-                                    ),
-                                )
-                                .child(
-                                    Label::new(reason).size(LabelSize::XSmall).color(
-                                        Color::Custom(style::mismatch_color(status, colors)),
-                                    ),
-                                ),
+                                .w_full()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .gap_1()
+                                .pl(px(28.))
+                                .when_some(link, |this, link| {
+                                    this.child(
+                                        chip(link, cx).max_w(px(LINK_MAX_WIDTH)).overflow_hidden(),
+                                    )
+                                })
+                                .when_some(first_owner, |this, owner| {
+                                    this.child(
+                                        chip(owner, cx)
+                                            .max_w(px(OWNER_MAX_WIDTH))
+                                            .overflow_hidden(),
+                                    )
+                                })
+                                .when(more_owners > 0, |this| {
+                                    this.child(chip(format!("+{more_owners}"), cx))
+                                })
+                                .when(partial, |this| this.child(chip("partial", cx)))
+                                .when_some(mismatch, |this, reason| {
+                                    let tip = reason.clone();
+                                    this.child(
+                                        h_flex()
+                                            .id(SharedString::from(format!("mismatch-{index}")))
+                                            .min_w_0()
+                                            .flex_1()
+                                            .gap_0p5()
+                                            .overflow_hidden()
+                                            .tooltip(Tooltip::text(tip))
+                                            .child(
+                                                Icon::new(IconName::Warning)
+                                                    .size(IconSize::XSmall)
+                                                    .color(Color::Custom(warn)),
+                                            )
+                                            .child(
+                                                Label::new(reason)
+                                                    .size(LabelSize::XSmall)
+                                                    .truncate()
+                                                    .color(Color::Custom(warn)),
+                                            ),
+                                    )
+                                }),
                         )
                     })
-                    .child(bar(&progress, color, cx))
-                    .child(Label::new(progress_text(&progress)).size(LabelSize::XSmall))
                     .into_any_element()
             }
             Row::Deliverable {
@@ -484,6 +558,7 @@ mod tests {
     use crate::runner::RunError;
     use crate::store::{Clock, Provider};
     use gpui::TestAppContext;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
@@ -630,6 +705,39 @@ mod tests {
             "undrawn panel kept polling"
         );
         store.update(cx, |store, cx| store.set_panel_visible(id, false, cx));
+    }
+
+    /// The right side (state, bar, n/m) stays on screen and the title keeps a
+    /// readable width at the default 360 px and at narrower widths, with a link
+    /// chip, three owners, a partial chip and a long mismatch.
+    #[gpui::test]
+    async fn node_rows_keep_their_right_side_and_a_title_at_narrow_widths(cx: &mut TestAppContext) {
+        let (store, _, _) = setup(cx, |_| {
+            Ok(include_str!("../tests/fixtures/tree_stress.json").to_string())
+        });
+        let (panel, cx) =
+            cx.add_window_view(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
+        panel.update_in(cx, |panel, window, cx| panel.set_active(true, window, cx));
+        cx.run_until_parked();
+        for width in [360., 300., 240.] {
+            cx.simulate_resize(gpui::size(px(width), px(400.)));
+            cx.run_until_parked();
+            let count = cx.debug_bounds("count-0").expect("count drawn");
+            let title = cx.debug_bounds("title-0").expect("title drawn");
+            assert!(
+                count.right() <= px(width),
+                "{width}px: done/total is off screen: {count:?}"
+            );
+            assert!(
+                title.size.width >= px(TITLE_MIN_WIDTH) - px(1.),
+                "{width}px: title squeezed to {:?}",
+                title.size.width
+            );
+            assert!(
+                title.right() <= count.left(),
+                "{width}px: title overlaps the right side"
+            );
+        }
     }
 
     #[test]

@@ -1,0 +1,6 @@
+{"version":2,"install_tracking":true,"workstreams":[
+ {"id":"w","title":"A workstream with a very long title that cannot possibly fit in three hundred and sixty pixels","state":"building",
+  "owners":["cpzed-manager-with-a-long-name","cpzed-d2a","cpzed-d2b"],"link":{"kind":"epic","ref":"CPZED-12345-LONG-LINK-REF"},
+  "progress":{"done":12,"total":99},"mismatch":true,
+  "mismatch_reason":"workstream marked done but 3 deliverables are still open and one has failing CI",
+  "partial":true,"deliverables":[],"children":[]}]}
