@@ -6,6 +6,8 @@
 #   CPZED_APP_DIR   where CPZed.app lives and where .cpzed-stage/ is   (default /Applications)
 #   CPZED_DATA_DIR  Zed user data to back up                           (default ~/Library/Application Support/Zed)
 #   CPZED_CONF_DIR  ~/.config/zed                                      (default ~/.config/zed)
+#   CPZED_LOCAL_BIN_DIR   where the cpzed-deliverables symlink goes     (default ~/.local/bin)
+#   CPZED_DELIVERABLES_DIR  where deployed.json is written             (default ~/.claude/deliverables)
 #   CPZED_PORT      single-instance port                               (default 43737 + 200 + uid, stable channel)
 #   CPZED_QUIT_CMD / CPZED_OPEN_CMD / CPZED_NOTIFY_CMD / CPZED_SIGN_CMD / CPZED_BUNDLE_CMD /
 #   CPZED_HID_IDLE_CMD / CPZED_GH_CMD   overrides for the effects (argv-split, no shell)
@@ -36,6 +38,8 @@ HOME_DIR=${CPZED_HOME_DIR:-$HOME/Library/Application Support/CPZed}
 APP_DIR=${CPZED_APP_DIR:-/Applications}
 DATA_DIR=${CPZED_DATA_DIR:-$HOME/Library/Application Support/Zed}
 CONF_DIR=${CPZED_CONF_DIR:-$HOME/.config/zed}
+LOCAL_BIN_DIR=${CPZED_LOCAL_BIN_DIR:-$HOME/.local/bin}
+DELIV_DIR=${CPZED_DELIVERABLES_DIR:-$HOME/.claude/deliverables}
 PORT=${CPZED_PORT:-$((43737 + 200 + $(id -u)))}
 STATE=$HOME_DIR/state.json
 HOLD=$HOME_DIR/hold
@@ -59,7 +63,7 @@ dl_confine() {
   [[ "$lp" != / && "$lp" != /applications && "$lp" != "$(_dl_rp "$HOME" | tr A-Z a-z)" && "$lp" != /users && "$lp" != /library && "$lp" != /private ]] \
     || dl_die "test prefix is a protected path: $pre" 99
   case "$lp/" in /applications/*|/system/*|/library/*|/usr/*|/bin/*|/sbin/*) dl_die "test prefix is a protected path: $pre" 99;; esac
-  for p in "$HOME_DIR" "$APP_DIR" "$DATA_DIR" "$CONF_DIR" "${CPZED_REPO:-$pre}" "${CPZED_LEDGER:-$pre}" "${CPZED_ZED_LOG:-$pre}"; do
+  for p in "$HOME_DIR" "$APP_DIR" "$DATA_DIR" "$CONF_DIR" "$LOCAL_BIN_DIR" "$DELIV_DIR" "${CPZED_REPO:-$pre}" "${CPZED_LEDGER:-$pre}" "${CPZED_ZED_LOG:-$pre}"; do
     local lq; lq=$(_dl_rp "$p" | tr A-Z a-z)
     case "$lq/" in "$lp"/*) ;; *) dl_die "TEST CONFINEMENT: $p is outside $pre" 99 ;; esac
   done
