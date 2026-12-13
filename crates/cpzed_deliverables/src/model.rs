@@ -110,7 +110,10 @@ pub struct Step {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct Deliverable {
-    /// `owner/repo#N`.
+    /// `pr` (default) or `doc`.
+    #[serde(default = "default_kind")]
+    pub kind: String,
+    /// `owner/repo#N` for a PR, the absolute file path for a doc.
     pub r#ref: String,
     #[serde(default)]
     pub title: String,
@@ -132,20 +135,52 @@ pub struct Deliverable {
 }
 
 impl Deliverable {
-    /// `#N` of the ref (the whole ref when it has no `#`).
+    pub fn is_doc(&self) -> bool {
+        self.kind == "doc"
+    }
+
+    /// `#N` of the ref (the whole ref when it has no `#`); a doc shows its file name.
     pub fn number_label(&self) -> &str {
+        if self.is_doc() {
+            return self.r#ref.rsplit('/').next().unwrap_or(&self.r#ref);
+        }
         match self.r#ref.rsplit_once('#') {
             Some((_, number)) => number,
             None => &self.r#ref,
         }
     }
 
-    /// The step that explains the state: the first one not done.
+    /// The step that explains the state: the first one that is not done. A step whose
+    /// state is unknown (e.g. "Installed ?" while installs are not tracked) never
+    /// explains anything: it is not work in progress.
     pub fn current_step(&self) -> Option<&Step> {
         self.steps
             .iter()
-            .find(|step| step.state != StepState::Done)
+            .find(|step| !matches!(step.state, StepState::Done | StepState::Unknown))
+            .or_else(|| {
+                self.steps
+                    .iter()
+                    .rev()
+                    .find(|step| step.state == StepState::Done)
+            })
             .or(self.steps.last())
+    }
+
+    /// The state to draw. The collector calls a PR "active" while its last step is
+    /// unknown; when nothing is in progress or blocked and the only open steps are
+    /// unknown, it is shown as unknown, not as in progress.
+    pub fn display_state(&self) -> StepState {
+        let open = |state| self.steps.iter().any(|step| step.state == state);
+        if self.state == StepState::Active
+            && open(StepState::Unknown)
+            && !open(StepState::Active)
+            && !open(StepState::Blocked)
+            && !open(StepState::Todo)
+        {
+            StepState::Unknown
+        } else {
+            self.state
+        }
     }
 }
 
@@ -206,6 +241,10 @@ pub struct Tree {
 pub struct ScopeInfo {
     #[serde(default)]
     pub resolved: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+fn default_kind() -> String {
+    "pr".into()
 }
 
 fn default_true() -> bool {

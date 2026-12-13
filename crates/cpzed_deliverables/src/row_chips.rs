@@ -24,8 +24,18 @@ pub const CHIP_REFRESH: Duration = Duration::from_secs(60);
 const CHECK_EVERY: Duration = Duration::from_secs(5);
 /// A row that has not drawn for this long no longer counts as visible.
 const SEEN_FOR: Duration = Duration::from_secs(180);
+/// Chips from the last good run expire after this many failed runs in a row...
+pub const CHIP_MAX_FAILURES: u32 = 5;
+/// ...or when the last good run is this old, so a permanently failing collector
+/// never leaves stale chips on the rows.
+pub const CHIP_MAX_AGE: Duration = Duration::from_secs(300);
 /// The chip text is at most this many characters.
 pub const MAX_CHIP_CHARS: usize = 12;
+
+/// True when chips from a run `age` ago, followed by `failures` failed runs, are stale.
+pub fn chips_expired(failures: u32, age: Option<Duration>) -> bool {
+    failures >= CHIP_MAX_FAILURES || age.is_some_and(|age| age >= CHIP_MAX_AGE)
+}
 
 /// The chip of one row: the label of the node its session works on, a "+N" suffix
 /// when it owns more, and a tooltip naming them.
@@ -146,6 +156,10 @@ pub struct RowChipStore {
     provider: Provider,
     clock: Clock,
     chips: BTreeMap<String, RowChip>,
+    /// Failed runs since the last good one.
+    failures: u32,
+    /// When `chips` came from a good run.
+    chips_at: Option<Instant>,
     /// Attach ids rows asked for, with when they last drew.
     wanted: RefCell<BTreeMap<String, Instant>>,
     sources: Vec<ActiveSource>,
@@ -197,6 +211,8 @@ impl RowChipStore {
                 provider,
                 clock,
                 chips: BTreeMap::new(),
+                failures: 0,
+                chips_at: None,
                 wanted: RefCell::new(BTreeMap::new()),
                 sources: Vec::new(),
                 active: None,
@@ -222,6 +238,12 @@ impl RowChipStore {
             self.wanted
                 .borrow_mut()
                 .insert(id.to_string(), (self.clock)());
+        }
+        let age = self
+            .chips_at
+            .map(|at| (self.clock)().saturating_duration_since(at));
+        if chips_expired(self.failures, age) {
+            return None;
         }
         self.chips.get(id).cloned()
     }
@@ -289,8 +311,15 @@ impl RowChipStore {
                 this.run = None;
                 // Fail quiet = no change: only a successful run replaces the chips, so a
                 // transient collector timeout never flickers them off.
-                if let Ok(chips) = result {
-                    this.chips = chips;
+                // Failed runs only count: after CHIP_MAX_FAILURES (or CHIP_MAX_AGE since the last
+                // good run) `chip_for` stops returning the stale chips.
+                match result {
+                    Ok(chips) => {
+                        this.chips = chips;
+                        this.failures = 0;
+                        this.chips_at = Some((this.clock)());
+                    }
+                    Err(_) => this.failures += 1,
                 }
                 cx.notify();
             })
@@ -528,6 +557,63 @@ mod tests {
         rig.advance(cx, 61);
         rig.draw(cx, &ROWS);
         rig.poll(cx);
+        assert!(rig.draw(cx, &ROWS).iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn chips_expire_after_five_failures_or_five_minutes() {
+        assert!(!chips_expired(0, None));
+        assert!(!chips_expired(4, Some(Duration::from_secs(299))));
+        assert!(chips_expired(5, Some(Duration::from_secs(1))));
+        assert!(chips_expired(0, Some(Duration::from_secs(300))));
+    }
+
+    fn fail(rig: &Rig, cx: &mut TestAppContext) {
+        rig.store.update(cx, |store, _| {
+            store.provider =
+                Arc::new(|_: &[String]| Box::pin(async { Err(RunError::Failed("boom".into())) }));
+        });
+    }
+
+    #[gpui::test]
+    async fn chips_expire_after_five_failed_runs_in_a_row(cx: &mut TestAppContext) {
+        let rig = rig(cx, Ok(REPLY.to_string()));
+        rig.draw(cx, &ROWS);
+        rig.poll(cx);
+        assert!(rig.draw(cx, &ROWS)[0].is_some());
+        fail(&rig, cx);
+        for run in 1..=5 {
+            rig.advance(cx, 61);
+            rig.draw(cx, &ROWS);
+            rig.poll(cx);
+            let shown = rig.draw(cx, &ROWS)[0].is_some();
+            // 5 x 61 s = 305 s would also trip the age rule, so stay under it: see below.
+            if run < 4 {
+                assert!(shown, "run {run}: the last good chips are kept");
+            }
+        }
+        assert!(rig.draw(cx, &ROWS).iter().all(Option::is_none));
+        // A good run brings them back.
+        rig.store.update(cx, |store, _| {
+            store.provider = Arc::new(|_: &[String]| Box::pin(async { Ok(REPLY.to_string()) }));
+        });
+        rig.advance(cx, 61);
+        rig.draw(cx, &ROWS);
+        rig.poll(cx);
+        assert!(rig.draw(cx, &ROWS)[0].is_some());
+    }
+
+    #[gpui::test]
+    async fn chips_expire_after_five_minutes_without_a_good_run(cx: &mut TestAppContext) {
+        let rig = rig(cx, Ok(REPLY.to_string()));
+        rig.draw(cx, &ROWS);
+        rig.poll(cx);
+        assert!(rig.draw(cx, &ROWS)[0].is_some());
+        // No further run happens (the sidebar is hidden), the chips age out.
+        rig.active.set(false);
+        rig.advance(cx, 299);
+        assert!(rig.draw(cx, &ROWS)[0].is_some());
+        rig.advance(cx, 2);
         assert!(rig.draw(cx, &ROWS).iter().all(Option::is_none));
     }
 

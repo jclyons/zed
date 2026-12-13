@@ -33,7 +33,7 @@ Files (all under $CPZED_DELIVERABLES_DIR, default ~/.claude/deliverables):
   <session>.json   manifest of refs (only writer: this CLI; flock + atomic replace)
   .cache.json      ref-keyed cache (shared by every session) + per-repo `gh pr list` discovery ("lists")
   workstreams/<project>.json   workstreams > tasks > items (flock + atomic replace; PRs are always derived)
-  deployed.json    optional {"commit": sha, "version": str}: the deployed build (for "Released")
+  deployed.json    optional {"commit": sha, "version": str}: the deployed build (for "Installed")
 
 Environment (all optional; tests point them at a temp prefix):
   CPZED_SESSION, CPZED_DEFAULT_REPO (jclyons/zed), CPZED_LEDGER (merge-ledger.json),
@@ -455,7 +455,7 @@ def pr_steps(rec, ledger_hit):
         {"label": "Reviewer", "state": "done" if rev or merged else "todo"},
         {"label": "Tester", "state": "done" if tst or merged else "todo"},
         {"label": "Merged", "state": "done" if merged else "todo"},
-        {"label": ("Released in %s" % rel.get("version") if rel and rel.get("version") else "Released"),
+        {"label": ("Installed in %s" % rel.get("version") if rel and rel.get("version") else "Installed"),
          "state": "done" if rel else "todo"},
     ]
     if deployed() is None:  # install not tracked (no deployed.json): the last step is unknown, not todo
@@ -734,6 +734,7 @@ def check_doc(doc, path):
          "repos is not a list of strings")
     need(isinstance(doc.get("workstreams"), list), "workstreams is not a list")
     seen = set()
+    names_seen = {}
 
     def node(n, level, where):
         need(isinstance(n, dict), "%s is not an object" % where)
@@ -753,6 +754,14 @@ def check_doc(doc, path):
         dl = n.get("deliverables", [])
         need(isinstance(dl, list) and all(isinstance(d, dict) and isinstance(d.get("ref"), str) and d.get("kind") in ("pr", "doc")
                                           for d in dl), "%s: bad deliverables" % where)
+        for d in dl:
+            if d["kind"] == "pr":
+                need(re.fullmatch(r"[\w.-]+/[\w.-]+#\d+", d["ref"]) is not None,
+                     "%s: bad PR ref %r (want owner/repo#N)" % (where, d["ref"]))
+        names = [norm_key(x) for x in n.get("keys", [])] + ([norm_key(ln["ref"])] if ln else [])
+        for x in names:
+            need(x not in names_seen, "duplicate key %r (on %s and %s)" % (x, names_seen.get(x), i))
+            names_seen[x] = i
         need(isinstance(n.get("doc", ""), str), "%s: doc is not a string" % where)
         need(n.get("doc_decision") in (None, "pending", "answered"), "%s: bad doc_decision" % where)
         need(all(d.get("decision") in (None, "pending", "answered") for d in dl), "%s: bad decision" % where)
@@ -1012,9 +1021,11 @@ def count_nodes(n):
 
 def cmd_ws_rm(args):
     def fn(doc):
-        _, _, w = find_node(doc, args.id)
+        lv, _, w = find_node(doc, args.id)
         if w is None:
             return "removed 0"
+        if lv != "workstream":
+            raise SystemExit("%s is a %s, not a workstream; use `node rm %s`" % (w["id"], lv, w["id"]))
         return rm_node(doc, w, args.force)
     ws_mutate(args, fn)
 
@@ -1746,8 +1757,8 @@ def cmd_tree(args):
         units = [c["progress"]["total"] and c["progress"]["done"] == c["progress"]["total"] for c in children]
         done = sum(1 for u in units if u) + sum(1 for p in counted if pr_installed(p, tracking))
         total = len(children) + len(counted)
-        for dc in docs:  # a doc is ONE deliverable: done only when all its checkboxes are checked (row shows 3/5)
-            done += dc["progress"]["done"] == dc["progress"]["total"]
+        for dc in docs:  # a doc is ONE deliverable: done only when every checkbox is checked AND no decision is
+            done += dc["state"] == "done"  # pending (the row still shows 3/5 checkboxes)
             total += 1
         if not total:
             done, total = (1 if n.get("state") == "done" else 0), 1

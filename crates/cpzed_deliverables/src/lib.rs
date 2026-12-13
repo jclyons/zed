@@ -12,7 +12,7 @@ mod scope;
 mod store;
 mod style;
 
-pub use panel::{DeliverablesPanel, show_thread};
+pub use panel::{DeliverablesPanel, follow_thread, show_thread};
 pub use remote::{
     SshAttach, is_valid_host, parse_ssh_attach, qualify, reference_of_command, sole_host,
 };

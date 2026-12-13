@@ -156,7 +156,7 @@ class Acceptance(Base):
         env = {"CPZED_DELIVERABLES_TTL": "0"}  # everything not frozen is always stale
         first = self.status("s", extra=env)
         by = {i["ref"]: i for i in first["items"]}
-        self.assertEqual(by["jclyons/zed#1"]["steps"][-1], {"label": "Released in 1.31.0-cpzed.4", "state": "done"})
+        self.assertEqual(by["jclyons/zed#1"]["steps"][-1], {"label": "Installed in 1.31.0-cpzed.4", "state": "done"})
         self.status("s", extra=env)
         calls = self.gh_calls()
         self.assertEqual(len(calls), 2, calls)
@@ -232,7 +232,7 @@ class Acceptance(Base):
     def test_6_merged_not_ancestor_of_deployed_is_refetched(self):
         first, calls = self._merged_pair(1)  # deployed = c1, merge commit = c2 (newer, NOT an ancestor)
         self.assertEqual(len(calls), 2, calls)
-        self.assertEqual(first["items"][0]["steps"][-1], {"label": "Released", "state": "todo"})
+        self.assertEqual(first["items"][0]["steps"][-1], {"label": "Installed", "state": "todo"})
 
     def test_7_merged_without_deployed_json_is_refetched(self):
         first, calls = self._merged_pair(0, write_deployed=False)
@@ -493,6 +493,53 @@ class WorkstreamsFile(Base):
         self.assertEqual(self.doc()["workstreams"][0]["tasks"], [])
         self.ws("rm", "winddown")
         self.assertEqual(self.doc()["workstreams"], [])
+
+    def test_ws_rm_refuses_tasks_and_items_and_node_rm_removes_them(self):
+        self.seed()
+        self.run_cli("item", "add", "i1", "--task", "w1", "--title", "i")
+        before = self.rd()
+        for ident in ("w1", "i1"):
+            r = self.ws("rm", ident, "--force", check=False)
+            self.assertNotEqual(r.returncode, 0, ident)
+            self.assertIn("node rm", r.stderr)
+        self.assertEqual(self.rd(), before)  # nothing written
+        self.run_cli("node", "rm", "i1")
+        self.assertEqual(self.task()["items"], [])
+        self.assertEqual(self.ws("rm", "nope").returncode, 0)  # an unknown id stays a no-op
+
+    def hand_edit(self, fn):
+        d = json.loads(self.rd())
+        fn(d)
+        with open(self.wpath(), "w") as f:
+            json.dump(d, f)
+
+    def test_bad_hand_edited_deliverable_refs_are_refused_not_crashed(self):
+        self.seed()
+        for bad in ("jclyons/zed", "jclyons/zed#x", "#5", "5", "a b/c#1"):
+            self.hand_edit(lambda d, bad=bad: d["workstreams"][0]["tasks"][0].__setitem__(
+                "deliverables", [{"kind": "pr", "ref": bad}]))
+            for args in (("tree", "--json", "--all"), ("ws", "list")):
+                r = self.run_cli(*args, check=False)
+                self.assertNotEqual(r.returncode, 0, (bad, args))
+                self.assertNotIn("Traceback", r.stderr, (bad, args))
+                self.assertIn("bad PR ref", r.stderr, (bad, args))
+
+    def test_duplicate_keys_in_a_hand_edited_file_are_refused(self):
+        self.seed()
+        self.run_cli("item", "add", "i1", "--task", "w1", "--title", "i", "--key", "CPZED-I1")
+        for edit in (lambda d: d["workstreams"][0]["tasks"][0]["items"][0].__setitem__("keys", ["cpzed-w1"]),
+                     lambda d: d["workstreams"][0]["tasks"][0].__setitem__("keys", ["A", "a"]),
+                     lambda d: d["workstreams"][0]["tasks"][0].__setitem__(
+                         "link", {"kind": "ticket", "ref": "cpzed-i1"})):
+            self.seed_file = self.rd()
+            self.hand_edit(edit)
+            r = self.run_cli("tree", "--json", "--all", check=False)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("duplicate key", r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+            with open(self.wpath(), "w") as f:
+                f.write(self.seed_file)
+        self.assertEqual(self.run_cli("tree", "--json", "--all").returncode, 0)
 
     def test_set_moves_between_parents(self):
         self.seed()
@@ -1062,6 +1109,22 @@ class DocsAndJira(Tree):
         self.assertEqual((t["deliverables"][0]["state"], t["progress"]), ("done", {"done": 1, "total": 1}))
         self.run_cli("set", "doc", p, "--decision", "pending")
         self.assertEqual(self.find(self.tree("--all"), "t")["deliverables"][0]["decisions"]["state"], "pending")
+
+    def test_doc_with_all_boxes_checked_but_a_decision_pending_is_not_done(self):
+        p = self.write_doc("d.md", "- [x] a\n- [x] b\n- Q1 needs the user's decision: x\n")
+        self.seed_task("--deliverable", "doc:" + p)
+        t = self.find(self.tree("--all"), "t")
+        d = t["deliverables"][0]
+        self.assertEqual((d["checkboxes"], d["state"]), ({"done": 2, "total": 2}, "active"))
+        self.assertEqual(t["progress"], {"done": 0, "total": 1})  # the node does not count the doc as done
+        self.run_cli("set", "doc", p, "--decision", "answered")
+        t = self.find(self.tree("--all"), "t")
+        self.assertEqual((t["deliverables"][0]["state"], t["progress"]), ("done", {"done": 1, "total": 1}))
+        # answered decisions but an unchecked box: still not done
+        q = self.write_doc("e.md", "- [x] a\n- [ ] b\n")
+        self.run_cli("deliverable", "add", "t", "doc:" + q)
+        t = self.find(self.tree("--all"), "t")
+        self.assertEqual(t["progress"], {"done": 1, "total": 2})
 
     def test_set_doc_unknown_path_refused(self):
         self.seed_task()

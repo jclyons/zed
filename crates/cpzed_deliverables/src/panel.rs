@@ -17,7 +17,7 @@ use workspace::Workspace;
 use workspace::dock::{DockPosition, Panel, PanelEvent};
 
 use crate::model::{NodeState, Progress, StepState};
-use crate::rows::{self, Row, UNFILED_KEY};
+use crate::rows::{self, OpenTarget, Row, UNFILED_KEY};
 use crate::store::{Data, DeliverablesStore, Scope, ScopeData};
 use crate::style;
 
@@ -62,12 +62,37 @@ pub struct DeliverablesPanel {
     thread_ids: Option<Vec<String>>,
     /// The thread view starts fully open; these keys were closed by the user.
     thread_collapsed: HashSet<String>,
+    /// Keys of the deliverable rows whose step list is open.
+    steps_open: HashSet<String>,
+    /// Thread view: false = pinned to the chosen thread; true = follows the sidebar
+    /// selection (`follow_thread`).
+    follow: bool,
+    /// The workspace that opens doc rows (None in tests).
+    workspace: Option<WeakEntity<Workspace>>,
+    /// Test seam: replaces the real URL/file opener.
+    #[cfg(test)]
+    opened: Option<std::rc::Rc<dyn Fn(&OpenTarget)>>,
     /// Row key to highlight (set by the jump from the thread view).
     selected: Option<String>,
     scroll: ScrollHandle,
     scroll_to_selected: bool,
     position: DockPosition,
     _subscriptions: Vec<Subscription>,
+}
+
+/// The sidebar selection moved to the thread `sessions` belong to: a Deliverables panel
+/// that is set to follow the selection switches to it (never opens or focuses the panel).
+pub fn follow_thread(
+    workspace: &Entity<Workspace>,
+    title: String,
+    sessions: Vec<String>,
+    cx: &mut App,
+) {
+    workspace.update(cx, |workspace, cx| {
+        if let Some(panel) = workspace.panel::<DeliverablesPanel>(cx) {
+            panel.update(cx, |panel, cx| panel.follow_thread(title, sessions, cx));
+        }
+    });
 }
 
 /// Opens the Deliverables panel on a thread's view (the thread right-click menu).
@@ -101,7 +126,12 @@ impl DeliverablesPanel {
                 workspace.toggle_panel_focus::<DeliverablesPanel>(window, cx);
             });
             let store = DeliverablesStore::global(cx);
-            cx.new(|cx| Self::new(store, window, cx))
+            let weak = cx.weak_entity();
+            cx.new(|cx| {
+                let mut panel = Self::new(store, window, cx);
+                panel.workspace = Some(weak);
+                panel
+            })
         })
     }
 
@@ -125,6 +155,11 @@ impl DeliverablesPanel {
             thread_title: None,
             thread_ids: None,
             thread_collapsed: HashSet::new(),
+            steps_open: HashSet::new(),
+            follow: false,
+            workspace: None,
+            #[cfg(test)]
+            opened: None,
             selected: None,
             scroll: ScrollHandle::new(),
             scroll_to_selected: false,
@@ -152,11 +187,60 @@ impl DeliverablesPanel {
         cx.notify();
     }
 
+    fn toggle_steps(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.steps_open.remove(key) {
+            self.steps_open.insert(key.to_string());
+        }
+        cx.notify();
+    }
+
+    /// Pin the Thread view to its thread, or let it follow the sidebar selection.
+    fn set_follow(&mut self, follow: bool, cx: &mut Context<Self>) {
+        self.follow = follow;
+        cx.notify();
+    }
+
+    /// The sidebar selection moved to another thread. Switches the Thread view only while
+    /// following; a pinned panel (and the Workstreams view) stays where it is.
+    pub fn follow_thread(&mut self, title: String, sessions: Vec<String>, cx: &mut Context<Self>) {
+        if !self.follow || self.view != View::Thread {
+            return;
+        }
+        if self.thread_ids.as_ref() == Some(&sessions) && self.thread_title.as_ref() == Some(&title)
+        {
+            return;
+        }
+        self.show_thread(title, sessions, cx);
+    }
+
+    /// Opens what a row points at: a URL in the browser, a doc in the workspace.
+    fn open_target(&self, target: &OpenTarget, window: &mut Window, cx: &mut App) {
+        #[cfg(test)]
+        if let Some(opened) = &self.opened {
+            opened(target);
+            return;
+        }
+        match target {
+            OpenTarget::Url(url) => cx.open_url(url),
+            OpenTarget::File(path) => {
+                if let Some(workspace) = self.workspace.as_ref().and_then(|w| w.upgrade()) {
+                    let path = std::path::PathBuf::from(path);
+                    workspace.update(cx, |workspace, cx| {
+                        workspace
+                            .open_abs_path(path, workspace::OpenOptions::default(), window, cx)
+                            .detach_and_log_err(cx);
+                    });
+                }
+            }
+        }
+    }
+
     /// Show the thread view over `sessions` (the thread's own session id and every
     /// descendant's). The collector runs once for them, never while hidden.
     pub fn show_thread(&mut self, title: String, sessions: Vec<String>, cx: &mut Context<Self>) {
         self.view = View::Thread;
         self.thread_title = Some(title);
+        self.steps_open.clear();
         self.thread_ids = Some(sessions.clone());
         self.thread_collapsed.clear();
         self.selected = None;
@@ -214,11 +298,13 @@ impl DeliverablesPanel {
             Data::Loading => vec![],
             Data::Failed(why) => vec![Row::Error { text: why.clone() }],
             Data::Ready(tree) => match self.view {
-                View::Workstreams => rows::flatten(tree, &self.expanded),
+                View::Workstreams => {
+                    rows::flatten_with_steps(tree, &self.expanded, &self.steps_open)
+                }
                 View::Thread => {
                     let mut open = rows::all_keys(tree);
                     open.retain(|key| !self.thread_collapsed.contains(key));
-                    rows::flatten(tree, &open)
+                    rows::flatten_with_steps(tree, &open, &self.steps_open)
                 }
             },
         }
@@ -297,9 +383,12 @@ impl Panel for DeliverablesPanel {
 /// Fixed widths of the always-visible right side of a node row, and the title floor.
 const STATE_WIDTH: f32 = 52.;
 const COUNT_WIDTH: f32 = 30.;
+/// PR rows carry more on the left (chevron, glyph), so their step column is narrower.
+const PR_STEP_WIDTH: f32 = 40.;
 const TITLE_MIN_WIDTH: f32 = 40.;
 const LINK_MAX_WIDTH: f32 = 96.;
 const OWNER_MAX_WIDTH: f32 = 110.;
+const CHIP_MIN_WIDTH: f32 = 28.;
 
 fn progress_text(progress: &Progress) -> SharedString {
     progress.label().into()
@@ -325,10 +414,15 @@ fn step_glyph(state: StepState) -> IconName {
     }
 }
 
+/// A chip. Too long text ends in an ellipsis (never wraps or clips mid-letter): the
+/// chip may shrink down to `CHIP_MIN_WIDTH` and callers cap it with `max_w`.
 fn chip(text: impl Into<SharedString>, cx: &App) -> gpui::Div {
     let colors = cx.theme().colors();
     div()
         .px_1()
+        .min_w(px(CHIP_MIN_WIDTH))
+        .flex_shrink(1.)
+        .overflow_hidden()
         .rounded_sm()
         .border_1()
         .border_color(colors.border)
@@ -336,8 +430,36 @@ fn chip(text: impl Into<SharedString>, cx: &App) -> gpui::Div {
         .child(
             Label::new(text.into())
                 .size(LabelSize::XSmall)
-                .color(Color::Custom(style::chip_text(colors))),
+                .color(Color::Custom(style::chip_text(colors)))
+                .truncate(),
         )
+}
+
+/// A chip that opens `url` on click (the click does not toggle the row under it).
+fn link_chip(
+    id: impl Into<SharedString>,
+    text: impl Into<SharedString>,
+    url: Option<String>,
+    cx: &mut Context<DeliverablesPanel>,
+) -> gpui::AnyElement {
+    let chip = chip(text, cx);
+    let id: SharedString = id.into();
+    let selector = id.to_string();
+    let Some(url) = url else {
+        return chip.debug_selector(move || selector).into_any_element();
+    };
+    let tip = url.clone();
+    chip.debug_selector(move || selector)
+        .id(id)
+        .cursor_pointer()
+        // A press on the chip must not reach the row under it (it would toggle it).
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .tooltip(Tooltip::text(tip))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            cx.stop_propagation();
+            this.open_target(&OpenTarget::Url(url.clone()), window, cx);
+        }))
+        .into_any_element()
 }
 
 fn bar(progress: &Progress, color: gpui::Hsla, cx: &App) -> gpui::Div {
@@ -387,6 +509,7 @@ impl DeliverablesPanel {
                 state,
                 progress,
                 link,
+                link_url,
                 owners,
                 mismatch,
                 partial,
@@ -500,7 +623,17 @@ impl DeliverablesPanel {
                                 .pl(px(28.))
                                 .when_some(link, |this, link| {
                                     this.child(
-                                        chip(link, cx).max_w(px(LINK_MAX_WIDTH)).overflow_hidden(),
+                                        div()
+                                            .max_w(px(LINK_MAX_WIDTH))
+                                            .min_w_0()
+                                            .flex_shrink(1.)
+                                            .overflow_hidden()
+                                            .child(link_chip(
+                                                format!("link-{index}"),
+                                                link,
+                                                link_url,
+                                                cx,
+                                            )),
                                     )
                                 })
                                 .when_some(first_owner, |this, owner| {
@@ -561,53 +694,138 @@ impl DeliverablesPanel {
                 state,
                 step,
                 progress,
-                url,
+                target,
                 error,
-                ..
+                expandable,
+                expanded,
+                doc,
             } => {
                 let color = style::step_state_color(state, status, colors);
                 let selected = self.selected.as_deref() == Some(key.as_str());
                 let owner_chips: Vec<String> = if thread_view { owners } else { vec![] };
                 let jump_id = format!("jump-pr-{index}");
+                // Same fixed right side as a node row: the step text, the bar, n/m.
+                let step_text = error.or(step).unwrap_or_else(|| state.text().to_string());
+                let step_tip = step_text.clone();
+                let chevron_key = key.clone();
+                let click_key = key.clone();
+                let click_target = target.clone();
                 let line = h_flex()
                     .w_full()
                     .min_w_0()
-                    .gap_1p5()
+                    .gap_1()
+                    .child(if expandable {
+                        div()
+                            .w(px(16.))
+                            .flex_none()
+                            .debug_selector(|| format!("steps-{index}"))
+                            .child(
+                                IconButton::new(
+                                    SharedString::from(format!("steps-{index}")),
+                                    if expanded {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    },
+                                )
+                                .icon_size(IconSize::XSmall)
+                                .tooltip(Tooltip::text(if expanded {
+                                    "Hide steps"
+                                } else {
+                                    "Show steps"
+                                }))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_steps(&chevron_key, cx);
+                                    },
+                                )),
+                            )
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .into_any_element()
+                    } else {
+                        div().w(px(16.)).flex_none().into_any_element()
+                    })
                     .child(
-                        Icon::new(step_glyph(state))
-                            .size(IconSize::XSmall)
-                            .color(Color::Custom(color)),
+                        Icon::new(if doc {
+                            IconName::FileTextOutlined
+                        } else {
+                            step_glyph(state)
+                        })
+                        .size(IconSize::XSmall)
+                        .color(Color::Custom(color)),
                     )
                     .child(
-                        Label::new(format!("#{number}"))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
+                        div()
+                            .flex_1()
+                            .min_w(px(TITLE_MIN_WIDTH))
+                            .overflow_hidden()
+                            .debug_selector(|| format!("title-{index}"))
+                            .child(
+                                Label::new(match (doc, title.is_empty()) {
+                                    (true, true) => number,
+                                    (true, false) => title,
+                                    (false, _) => format!("#{number} {title}"),
+                                })
+                                .size(LabelSize::Small)
+                                .truncate(),
+                            ),
                     )
-                    .child(Label::new(title).size(LabelSize::Small).truncate().flex_1())
                     .child(
-                        Label::new(error.or(step).unwrap_or_else(|| state.text().to_string()))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Custom(color)),
-                    )
-                    .child(Label::new(progress_text(&progress)).size(LabelSize::XSmall))
-                    .when(thread_view, |this| {
-                        this.child(jump_button(jump_id, key.clone(), parent_key.clone(), cx))
-                    });
+                        h_flex()
+                            .flex_none()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("step-text-{index}")))
+                                    .w(px(PR_STEP_WIDTH))
+                                    .overflow_hidden()
+                                    .tooltip(Tooltip::text(step_tip))
+                                    .child(
+                                        Label::new(step_text)
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Custom(color))
+                                            .truncate(),
+                                    ),
+                            )
+                            .child(bar(&progress, color, cx))
+                            .child(
+                                div()
+                                    .w(px(COUNT_WIDTH))
+                                    .debug_selector(|| format!("count-{index}"))
+                                    .child(
+                                        Label::new(progress_text(&progress))
+                                            .size(LabelSize::XSmall),
+                                    ),
+                            )
+                            .when(thread_view, |this| {
+                                this.child(jump_button(
+                                    jump_id,
+                                    key.clone(),
+                                    parent_key.clone(),
+                                    cx,
+                                ))
+                            }),
+                    );
                 v_flex()
                     .id(SharedString::from(format!("pr-{index}")))
                     .w_full()
                     .min_w_0()
                     .flex_none()
+                    .debug_selector(|| format!("row-{index}"))
                     .py_0p5()
-                    .pl(px(8. + depth as f32 * 14. + 14.))
+                    .pl(px(8. + depth as f32 * 14.))
                     .pr_2()
                     .overflow_hidden()
-                    .when(url.is_some(), |this| this.cursor_pointer())
+                    .when(target.is_some() || expandable, |this| this.cursor_pointer())
                     .when(selected, |this| this.bg(colors.element_selected))
                     .hover(|style| style.bg(colors.element_hover))
-                    .when_some(url, |this, url| {
-                        this.on_click(move |_, _, cx| cx.open_url(&url))
-                    })
+                    .on_click(cx.listener(move |this, _, window, cx| match &click_target {
+                        Some(target) => this.open_target(target, window, cx),
+                        None => this.toggle_steps(&click_key, cx),
+                    }))
                     .child(line)
                     .when(!owner_chips.is_empty(), |this| {
                         this.child(
@@ -629,6 +847,35 @@ impl DeliverablesPanel {
                                 ),
                         )
                     })
+                    .into_any_element()
+            }
+            Row::Step {
+                depth,
+                label,
+                state,
+            } => {
+                let color = style::step_state_color(state, status, colors);
+                h_flex()
+                    .id(SharedString::from(format!("step-{index}")))
+                    .w_full()
+                    .min_w_0()
+                    .flex_none()
+                    .gap_1p5()
+                    .py_0p5()
+                    .pl(px(8. + depth as f32 * 14. + 18.))
+                    .pr_2()
+                    .overflow_hidden()
+                    .child(
+                        Icon::new(step_glyph(state))
+                            .size(IconSize::XSmall)
+                            .color(Color::Custom(color)),
+                    )
+                    .child(
+                        Label::new(label)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Custom(color))
+                            .truncate(),
+                    )
                     .into_any_element()
             }
             Row::UnfiledHeader { count, expanded } => h_flex()
@@ -695,6 +942,7 @@ impl Render for DeliverablesPanel {
         let refresh_failed = active.refresh_failed.clone();
         let running = store.is_running();
         let thread_view = self.view == View::Thread;
+        let follow = self.follow;
         let thread_title = self.thread_title.clone();
         let no_sessions = thread_view
             && self.thread_ids.as_ref().is_some_and(|ids| ids.is_empty())
@@ -768,6 +1016,29 @@ impl Render for DeliverablesPanel {
                         )
                     })
                     .child(div().flex_1())
+                    .when(thread_view, |this| {
+                        // Pin (stay on this thread) or follow the sidebar selection.
+                        this.child(
+                            IconButton::new(
+                                "deliverables-follow",
+                                if follow {
+                                    IconName::Crosshair
+                                } else {
+                                    IconName::Pin
+                                },
+                            )
+                            .icon_size(IconSize::Small)
+                            .toggle_state(follow)
+                            .tooltip(Tooltip::text(if follow {
+                                "Following the selected thread (click to pin)"
+                            } else {
+                                "Pinned to this thread (click to follow the selection)"
+                            }))
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.set_follow(!follow, cx)),
+                            ),
+                        )
+                    })
                     .when(notes.install_not_tracked, |this| {
                         this.child(chip("install not tracked", cx))
                     })
@@ -1476,5 +1747,256 @@ mod tests {
         assert!(panel.read_with(cx, |panel, _| panel.selected.is_some()));
         clock.advance(cx, 5);
         assert!(panel.read_with(cx, |panel, _| panel.selected.is_none()));
+    }
+
+    const D5_TREE: &str = r#"{"version":2,"install_tracking":false,"workstreams":[
+      {"id":"w","level":"workstream","title":"Workstream","state":"building",
+       "link":{"kind":"epic","ref":"not-a-jira-key-just-long-text"},
+       "progress":{"done":1,"total":3},"children":[
+        {"id":"t","level":"task","title":"Task","state":"building","progress":{"done":1,"total":2},
+         "deliverables":[
+          {"kind":"pr","ref":"jclyons/zed#7","title":"CPZED-D5: a very long pull request title that cannot fit",
+           "url":"https://github.com/jclyons/zed/pull/7","progress":{"done":5,"total":6},"state":"active",
+           "steps":[{"label":"Opened","state":"done"},{"label":"Merged","state":"done"},
+                    {"label":"Installed ?","state":"unknown"}]},
+          {"kind":"doc","ref":"/tmp/d5-doc.md","title":"d5-doc.md","progress":{"done":1,"total":2},"state":"active","steps":[]}],
+         "children":[]}]}],"unfiled":[]}"#;
+
+    /// Opens everything and records what a click opens (no browser, no workspace).
+    fn d5_panel(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<DeliverablesPanel>,
+        Arc<std::sync::Mutex<Vec<OpenTarget>>>,
+        &mut gpui::VisualTestContext,
+    ) {
+        let (store, _, _) = setup(cx, |_| Ok(D5_TREE.to_string()));
+        let (panel, cx) =
+            cx.add_window_view(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
+        let opened: Arc<std::sync::Mutex<Vec<OpenTarget>>> = Default::default();
+        let sink = opened.clone();
+        panel.update_in(cx, |panel, window, cx| {
+            panel.opened = Some(std::rc::Rc::new(move |target| {
+                sink.lock().unwrap().push(target.clone())
+            }));
+            panel.expanded.extend(["w".to_string(), "w/t".to_string()]);
+            panel.set_active(true, window, cx);
+        });
+        cx.run_until_parked();
+        (panel, opened, cx)
+    }
+
+    fn leak(text: String) -> &'static str {
+        Box::leak(text.into_boxed_str())
+    }
+
+    /// The index of the first row matching `f`.
+    fn row_index(
+        panel: &Entity<DeliverablesPanel>,
+        cx: &mut gpui::VisualTestContext,
+        f: impl Fn(&Row) -> bool,
+    ) -> usize {
+        panel.read_with(cx, |panel, cx| {
+            panel.rows(cx).iter().position(|r| f(r)).expect("row")
+        })
+    }
+
+    #[gpui::test]
+    async fn a_click_on_a_pr_row_opens_its_url_a_doc_row_its_file_and_a_chip_its_ticket(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, opened, cx) = d5_panel(cx);
+        cx.simulate_resize(gpui::size(px(360.), px(400.)));
+        cx.run_until_parked();
+        let pr = row_index(&panel, cx, |r| {
+            matches!(r, Row::Deliverable { doc: false, .. })
+        });
+        let doc = row_index(&panel, cx, |r| {
+            matches!(r, Row::Deliverable { doc: true, .. })
+        });
+        let center = |cx: &mut gpui::VisualTestContext, name: String| {
+            cx.debug_bounds(leak(name)).expect("drawn").center()
+        };
+        let at = center(cx, format!("row-{pr}"));
+        cx.simulate_click(at, gpui::Modifiers::none());
+        let at = center(cx, format!("row-{doc}"));
+        cx.simulate_click(at, gpui::Modifiers::none());
+        // The workstream's link chip (row 0) opens its ticket, and does not toggle the row.
+        let at = center(cx, "link-0".to_string());
+        cx.simulate_click(at, gpui::Modifiers::none());
+        assert_eq!(
+            *opened.lock().unwrap(),
+            [
+                OpenTarget::Url("https://github.com/jclyons/zed/pull/7".into()),
+                OpenTarget::File("/tmp/d5-doc.md".into()),
+            ],
+            "the chip's ref is not a Jira key, so it has no target"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_jira_chip_click_opens_the_ticket_and_the_chevron_toggles_the_step_list(
+        cx: &mut TestAppContext,
+    ) {
+        let (store, _, _) = setup(cx, |_| {
+            Ok(D5_TREE.replace("not-a-jira-key-just-long-text", "CPZED-40"))
+        });
+        let (panel, cx) =
+            cx.add_window_view(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
+        let opened: Arc<std::sync::Mutex<Vec<OpenTarget>>> = Default::default();
+        let sink = opened.clone();
+        panel.update_in(cx, |panel, window, cx| {
+            panel.opened = Some(std::rc::Rc::new(move |t| {
+                sink.lock().unwrap().push(t.clone())
+            }));
+            panel.expanded.extend(["w".to_string(), "w/t".to_string()]);
+            panel.set_active(true, window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_resize(gpui::size(px(360.), px(400.)));
+        cx.run_until_parked();
+        let at = cx.debug_bounds("link-0").expect("chip").center();
+        cx.simulate_click(at, gpui::Modifiers::none());
+        assert_eq!(
+            *opened.lock().unwrap(),
+            [OpenTarget::Url(
+                "https://lyons-software.atlassian.net/browse/CPZED-40".into()
+            )]
+        );
+        assert!(
+            panel.read_with(cx, |p, _| p.expanded.contains("w")),
+            "the chip click toggled the row under it"
+        );
+        // Expand / collapse: the chevron opens the step list without opening the PR.
+        let pr = row_index(&panel, cx, |r| {
+            matches!(r, Row::Deliverable { doc: false, .. })
+        });
+        let steps = |panel: &Entity<DeliverablesPanel>, cx: &mut gpui::VisualTestContext| {
+            panel.read_with(cx, |p, cx| {
+                p.rows(cx)
+                    .iter()
+                    .filter(|r| matches!(r, Row::Step { .. }))
+                    .count()
+            })
+        };
+        assert_eq!(steps(&panel, cx), 0);
+        let _ = pr;
+        let click = |cx: &mut gpui::VisualTestContext| {
+            let at = cx
+                .debug_bounds(leak(format!("steps-{pr}")))
+                .expect("chevron")
+                .center();
+            cx.simulate_click(at, gpui::Modifiers::none());
+        };
+        click(cx);
+        assert_eq!(steps(&panel, cx), 3);
+        click(cx);
+        assert_eq!(steps(&panel, cx), 0);
+        assert_eq!(
+            opened.lock().unwrap().len(),
+            1,
+            "toggling steps opened something"
+        );
+    }
+
+    #[gpui::test]
+    async fn pr_rows_keep_a_fixed_right_side_and_chips_stay_capped_at_narrow_widths(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, _, cx) = d5_panel(cx);
+        let pr = row_index(&panel, cx, |r| {
+            matches!(r, Row::Deliverable { doc: false, .. })
+        });
+        let node = 1; // the task row
+        for width in [360., 300., 240.] {
+            cx.simulate_resize(gpui::size(px(width), px(400.)));
+            cx.run_until_parked();
+            let count = cx
+                .debug_bounds(leak(format!("count-{pr}")))
+                .expect("pr count");
+            let node_count = cx
+                .debug_bounds(leak(format!("count-{node}")))
+                .expect("node count");
+            let title = cx
+                .debug_bounds(leak(format!("title-{pr}")))
+                .expect("pr title");
+            assert!(
+                count.right() <= px(width),
+                "{width}px: PR n/m off screen {count:?}"
+            );
+            assert!(
+                title.size.width >= px(TITLE_MIN_WIDTH) - px(1.),
+                "{width}px: PR title squeezed"
+            );
+            assert!(
+                title.right() <= count.left(),
+                "{width}px: PR title overlaps the right side"
+            );
+            // Same columns as a node row: the n/m column ends at the same x.
+            assert_eq!(
+                count.right(),
+                node_count.right(),
+                "{width}px: right sides differ"
+            );
+            assert_eq!(count.size.width, node_count.size.width);
+            let chip = cx.debug_bounds("link-0").expect("link chip");
+            assert!(
+                chip.size.width <= px(LINK_MAX_WIDTH) + px(1.),
+                "{width}px: chip {chip:?}"
+            );
+            assert!(chip.right() <= px(width), "{width}px: chip off screen");
+            // A chip never wraps onto a second line (the row keeps its single-chip height).
+            let row = cx.debug_bounds("row-0").expect("row");
+            assert!(row.size.height < px(60.), "{width}px: row wrapped {row:?}");
+        }
+    }
+
+    #[gpui::test]
+    async fn pinned_stays_on_its_thread_and_following_switches_with_the_selection(
+        cx: &mut TestAppContext,
+    ) {
+        let (store, _, _, log) = setup_logged(cx, |_| Ok(D5_TREE.to_string()));
+        let (panel, cx) =
+            cx.add_window_view(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
+        panel.update_in(cx, |panel, window, cx| {
+            panel.set_active(true, window, cx);
+            panel.show_thread("A".into(), ids(&["a"]), cx);
+        });
+        cx.run_until_parked();
+        let thread = |panel: &Entity<DeliverablesPanel>, cx: &mut gpui::VisualTestContext| {
+            panel.read_with(cx, |p, _| {
+                (p.thread_title.clone(), p.thread_ids.clone(), p.follow)
+            })
+        };
+        // Pinned (the default): a selection change is ignored.
+        panel.update(cx, |p, cx| p.follow_thread("B".into(), ids(&["b"]), cx));
+        assert_eq!(
+            thread(&panel, cx),
+            (Some("A".into()), Some(ids(&["a"])), false)
+        );
+        // Following: the next selection switches the thread and its collector scope.
+        panel.update(cx, |p, cx| p.set_follow(true, cx));
+        panel.update(cx, |p, cx| p.follow_thread("B".into(), ids(&["b"]), cx));
+        cx.run_until_parked();
+        assert_eq!(
+            thread(&panel, cx),
+            (Some("B".into()), Some(ids(&["b"])), true)
+        );
+        assert!(
+            log.lock().unwrap().contains(&ids(&["b"])),
+            "the new thread was never fetched"
+        );
+        // Pinning again freezes it on B.
+        panel.update(cx, |p, cx| p.set_follow(false, cx));
+        panel.update(cx, |p, cx| p.follow_thread("C".into(), ids(&["c"]), cx));
+        assert_eq!(thread(&panel, cx).0, Some("B".into()));
+        // The Workstreams view never follows, even with follow on.
+        panel.update(cx, |p, cx| {
+            p.set_follow(true, cx);
+            p.show_workstreams(cx);
+            p.follow_thread("D".into(), ids(&["d"]), cx);
+        });
+        assert_eq!(thread(&panel, cx).0, Some("B".into()));
+        assert!(panel.read_with(cx, |p, _| p.view == View::Workstreams));
     }
 }

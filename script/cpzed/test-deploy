@@ -941,7 +941,7 @@ def walk(n):
     yield n
     for c in n.get("children", []): yield from walk(c)
 steps = [s for w in t["workstreams"] for n in walk(w) for d in n.get("deliverables", []) for s in d.get("steps", [])]
-inst = [s["state"] for s in steps if s["label"].startswith("Released")]
+inst = [s["state"] for s in steps if s["label"].startswith("Installed")]
 print(t["install_tracking"], ",".join(inst))'
 }
 sc_d1d_install() {
