@@ -159,7 +159,8 @@ pub fn flatten(tree: &Tree, expanded: &HashSet<String>) -> Vec<Row> {
     out
 }
 
-/// Every expandable key, to implement "expand all".
+/// Every expandable key (test helper for "expand all").
+#[cfg(test)]
 pub fn all_keys(tree: &Tree) -> HashSet<String> {
     fn walk(node: &Node, parent: &str, out: &mut HashSet<String>) {
         let key = if parent.is_empty() {
