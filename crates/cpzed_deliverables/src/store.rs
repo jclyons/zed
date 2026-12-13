@@ -12,8 +12,7 @@ use gpui::{App, AppContext as _, Context, Entity, EntityId, Global, Task};
 
 use crate::model::Tree;
 use crate::runner::{
-    AUTO_REFRESH, OUTPUT_CAP, ProviderSpec, RUN_TIMEOUT, RefreshGate, RunError, Trigger,
-    run_provider,
+    AUTO_REFRESH, OUTPUT_CAP, ProviderSpec, RUN_TIMEOUT, RefreshGate, RunError, Trigger, run_groups,
 };
 
 /// Monotonic clock for the refresh gate (a fake in tests, so the floor is testable).
@@ -26,6 +25,50 @@ pub type Provider =
     Arc<dyn Fn(&[String]) -> BoxFuture<'static, Result<String, RunError>> + Send + Sync>;
 
 pub const PROJECT: &str = "cpzed";
+
+/// The host the whole-tree (`--all`) view runs its collector on: the one machine every
+/// ssh-wrapped thread points to (set by the sidebar), `None` on the Studio itself.
+static COLLECTOR_HOST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Sets (or clears) the host of the whole-tree collector run.
+pub fn set_collector_host(host: Option<String>) {
+    let host = host.filter(|host| crate::remote::is_valid_host(host));
+    if let Ok(mut slot) = COLLECTOR_HOST.lock() {
+        *slot = host;
+    }
+}
+
+fn collector_host() -> Option<String> {
+    COLLECTOR_HOST.lock().ok().and_then(|slot| slot.clone())
+}
+
+/// The collector calls one provider run makes: nothing scoped means the whole tree
+/// (on `all_host`, or here); otherwise one call per host the sessions live on.
+pub(crate) fn collector_groups(
+    project: &str,
+    refs: &[String],
+    all_host: Option<&str>,
+) -> Vec<(Option<String>, ProviderSpec)> {
+    if refs.is_empty() {
+        return vec![match all_host {
+            Some(host) => (
+                Some(host.to_string()),
+                ProviderSpec::remote(host, project, &[]),
+            ),
+            None => (None, ProviderSpec::collector(project)),
+        }];
+    }
+    crate::remote::group_by_host(refs)
+        .into_iter()
+        .map(|(host, ids)| match host {
+            Some(host) => {
+                let spec = ProviderSpec::remote(&host, project, &ids);
+                (Some(host), spec)
+            }
+            None => (None, ProviderSpec::thread(project, &ids)),
+        })
+        .collect()
+}
 
 pub enum Data {
     Loading,
@@ -104,12 +147,8 @@ impl Global for GlobalStore {}
 impl DeliverablesStore {
     pub fn collector_provider() -> Provider {
         Arc::new(move |sessions: &[String]| {
-            let spec = if sessions.is_empty() {
-                ProviderSpec::collector(PROJECT)
-            } else {
-                ProviderSpec::thread(PROJECT, sessions)
-            };
-            Box::pin(async move { run_provider(&spec, RUN_TIMEOUT, OUTPUT_CAP).await })
+            let groups = collector_groups(PROJECT, sessions, collector_host().as_deref());
+            Box::pin(async move { run_groups(groups, RUN_TIMEOUT, OUTPUT_CAP).await })
         })
     }
 
@@ -362,5 +401,52 @@ impl DeliverablesStore {
                 _ => entry.data = Data::Failed(why),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+
+    fn refs(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn nothing_scoped_is_the_whole_tree_here_or_on_the_collector_host() {
+        let local = collector_groups("cpzed", &[], None);
+        assert_eq!(local, vec![(None, ProviderSpec::collector("cpzed"))]);
+        let remote = collector_groups("cpzed", &[], Some("studio.local"));
+        assert_eq!(remote.len(), 1);
+        assert_eq!(remote[0].0.as_deref(), Some("studio.local"));
+        assert_eq!(remote[0].1.program, "ssh");
+        assert!(remote[0].1.args[5].contains("tree --project cpzed --all --json"));
+    }
+
+    #[test]
+    fn a_mixed_set_is_one_call_per_host_with_every_session_flag() {
+        let groups = collector_groups(
+            "cpzed",
+            &refs(&["l1", "ssh:studio:s1", "ssh:studio:s2", "l2"]),
+            None,
+        );
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].0, None);
+        assert_eq!(
+            groups[0].1,
+            ProviderSpec::thread("cpzed", &refs(&["l1", "l2"]))
+        );
+        assert_eq!(groups[1].0.as_deref(), Some("studio"));
+        assert_eq!(
+            groups[1].1.args,
+            [
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=3",
+                "studio",
+                "zsh -lc 'cpzed-deliverables tree --project cpzed --session s1 --session s2 --json'"
+            ]
+        );
     }
 }

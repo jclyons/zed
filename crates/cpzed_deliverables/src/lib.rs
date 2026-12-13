@@ -4,6 +4,7 @@
 
 mod model;
 mod panel;
+mod remote;
 mod row_chips;
 mod rows;
 mod runner;
@@ -12,5 +13,9 @@ mod store;
 mod style;
 
 pub use panel::{DeliverablesPanel, show_thread};
+pub use remote::{
+    SshAttach, is_valid_host, parse_ssh_attach, qualify, reference_of_command, sole_host,
+};
 pub use row_chips::{ActiveSource, RowChip, RowChipStore, chips_for};
 pub use scope::{session_ids, with_descendants};
+pub use store::set_collector_host;

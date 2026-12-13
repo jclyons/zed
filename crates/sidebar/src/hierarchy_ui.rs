@@ -1122,10 +1122,30 @@ impl Sidebar {
                 .as_ref()
                 .and_then(|store| store.read(cx).state(id).init_command)
                 .and_then(|command| {
-                    agent_ui::terminal_restore::attach_target(&command).map(str::to_owned)
+                    cpzed_deliverables::reference_of_command(
+                        &command,
+                        agent_ui::terminal_restore::attach_target(&command),
+                    )
                 }),
             RowKey::Terminal(_) | RowKey::Thread(_) => None,
         });
+        // D4: when every attach thread is ssh-wrapped to one host, the whole-tree view
+        // runs its collector there too.
+        let commands: Vec<String> = restore
+            .as_ref()
+            .map(|store| {
+                live.iter()
+                    .filter_map(|row| match row {
+                        RowKey::Terminal(id) => store.read(cx).state(id).init_command,
+                        RowKey::Thread(_) => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        cpzed_deliverables::set_collector_host(cpzed_deliverables::sole_host(
+            commands.iter().map(String::as_str),
+            |command| agent_ui::terminal_restore::attach_target(command).is_some(),
+        ));
         let Some(workspace) = self
             .multi_workspace
             .upgrade()

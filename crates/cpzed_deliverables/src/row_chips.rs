@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use gpui::{App, AppContext as _, Context, Entity, Global, Task};
 
 use crate::model::{Node, NodeState, Tree};
-use crate::runner::{OUTPUT_CAP, ProviderSpec, RUN_TIMEOUT, run_provider};
-use crate::scope::is_valid_session_id;
+use crate::remote::{is_valid_ref, split_ref};
+use crate::runner::{OUTPUT_CAP, RUN_TIMEOUT, run_groups};
 use crate::store::{Clock, DeliverablesStore, PROJECT, Provider};
 
 /// At most one collector call per this long.
@@ -71,10 +71,12 @@ pub fn chips_for(tree: &Tree, ids: &[String]) -> BTreeMap<String, RowChip> {
     let mut nodes = Vec::new();
     walk(&tree.workstreams, &mut nodes);
     let mut out = BTreeMap::new();
-    for id in ids {
+    for reference in ids {
+        // A reference is `id` or `ssh:host:id`; the tree knows the bare id.
+        let id = split_ref(reference).1;
         let identities: Vec<&str> = match tree.scope.as_ref().and_then(|s| s.resolved.get(id)) {
             Some(list) if !list.is_empty() => list.iter().map(String::as_str).collect(),
-            _ => vec![id.as_str()],
+            _ => vec![id],
         };
         let mut owned: Vec<(u8, usize, &Node)> = nodes
             .iter()
@@ -103,7 +105,7 @@ pub fn chips_for(tree: &Tree, ids: &[String]) -> BTreeMap<String, RowChip> {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        out.insert(id.clone(), RowChip { text, tooltip });
+        out.insert(reference.clone(), RowChip { text, tooltip });
     }
     out
 }
@@ -163,8 +165,8 @@ impl RowChipStore {
     /// One real collector call for all `ids`.
     pub fn collector_provider() -> Provider {
         Arc::new(move |ids: &[String]| {
-            let spec = ProviderSpec::thread(PROJECT, ids);
-            Box::pin(async move { run_provider(&spec, RUN_TIMEOUT, OUTPUT_CAP).await })
+            let groups = crate::store::collector_groups(PROJECT, ids, None);
+            Box::pin(async move { run_groups(groups, RUN_TIMEOUT, OUTPUT_CAP).await })
         })
     }
 
@@ -216,7 +218,7 @@ impl RowChipStore {
     /// The chip of a row's attach id; also records that the row is on screen, so
     /// the next run covers it. Never starts a run by itself.
     pub fn chip_for(&self, id: &str) -> Option<RowChip> {
-        if is_valid_session_id(id) {
+        if is_valid_ref(id) {
             self.wanted
                 .borrow_mut()
                 .insert(id.to_string(), (self.clock)());

@@ -28,7 +28,7 @@ pub(crate) fn init_task_chips<T: 'static>(
 }
 
 /// D7: the task chip of a terminal row, from the row's saved `claude attach <id>`.
-/// Plain terminals, ssh attaches and a turned-off setting have none. The setting is
+/// Plain terminals and a turned-off setting have none. The setting is
 /// read by the store's own poll (not per row per render). Drawing a row also tells
 /// the store its id is on screen.
 pub(crate) fn task_chip(id: agent_ui::TerminalId, cx: &App) -> Option<cpzed_deliverables::RowChip> {
@@ -41,8 +41,11 @@ pub(crate) fn task_chip(id: agent_ui::TerminalId, cx: &App) -> Option<cpzed_deli
         .read(cx)
         .state(&id.to_key_string())
         .init_command?;
-    let attach = agent_ui::terminal_restore::attach_target(&command)?;
-    store.chip_for(attach)
+    let attach = cpzed_deliverables::reference_of_command(
+        &command,
+        agent_ui::terminal_restore::attach_target(&command),
+    )?;
+    store.chip_for(&attach)
 }
 
 /// Same cap as `cli::MAX_BADGES` (the CLI validates; this guards a hand-edited store).

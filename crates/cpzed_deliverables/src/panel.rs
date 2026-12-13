@@ -1131,6 +1131,33 @@ mod tests {
         assert!(matches!(rows.first(), Some(Row::Node { title, .. }) if title == "A"));
     }
 
+    #[gpui::test]
+    async fn an_unreachable_host_keeps_the_cache_and_names_the_host(cx: &mut TestAppContext) {
+        let (store, _, clock) = setup(cx, |n| {
+            if n == 0 {
+                Ok(r#"{"version":2,"install_tracking":true,"workstreams":[{"id":"a","title":"A"}]}"#
+                    .to_string())
+            } else {
+                Err(RunError::Unreachable("studio.local".into()))
+            }
+        });
+        let (panel, cx) =
+            cx.add_window_view(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
+        panel.update_in(cx, |panel, window, cx| panel.set_active(true, window, cx));
+        cx.run_until_parked();
+        clock.advance(cx, 61);
+        let (rows, notes) = panel.read_with(cx, |panel, cx| (panel.rows(cx), panel.notes(cx)));
+        assert!(notes.stale);
+        assert!(matches!(rows.first(), Some(Row::Node { title, .. }) if title == "A"));
+        let why = store.read_with(cx, |store, _| {
+            store
+                .scope_data(&crate::store::Scope::Global)
+                .refresh_failed
+                .clone()
+        });
+        assert_eq!(why.as_deref(), Some("Studio unreachable (studio.local)"));
+    }
+
     const THREAD_FIXTURE: &str = r#"{"version":2,"workstreams":[
       {"id":"ws","title":"WS","level":"workstream","state":"building","owners":["sub-a","sub-b"],
        "progress":{"done":0,"total":1},"deliverables":[],"children":[
