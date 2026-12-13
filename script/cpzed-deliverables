@@ -426,6 +426,19 @@ def finish_state(done, total, steps, blocked=False):
     return "active" if done else "todo"
 
 
+TICKET_RE = re.compile(r"^([A-Z][A-Z0-9]*-[A-Za-z0-9-]+):")
+
+
+def ticket_for(led, title):
+    """(ticket, source): merge-ledger `ticket` first, else the PR-title key, else (None, None)."""
+    if led and led.get("ticket"):
+        return led["ticket"], "ledger"
+    m = TICKET_RE.match(title or "")
+    if m:
+        return m.group(1), "title"
+    return None, None
+
+
 def pr_item(kind_ref, rec, auto, shared, error, entry_ref=None, title=None):
     item = {"kind": "pr", "ref": kind_ref, "title": title or "", "auto": auto, "url": None,
             "progress": {"done": 0, "total": 6}, "state": "unknown", "steps": [],
@@ -439,6 +452,9 @@ def pr_item(kind_ref, rec, auto, shared, error, entry_ref=None, title=None):
                  "progress": {"done": done, "total": len(steps)}})
     blocked = bool(led and led.get("hold")) or rec["state"] == "CLOSED"
     item["state"] = finish_state(done, len(steps), steps, blocked)
+    item["ticket"], src = ticket_for(led, item["title"])
+    if src:
+        item["source"] = src
     if led:
         item["ledger"] = {k: led.get(k) for k in ("reviewer", "tester", "hold", "user_approved", "sha")
                           if k in led}

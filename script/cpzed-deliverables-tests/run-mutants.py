@@ -23,6 +23,14 @@ MUTANTS = [
      "return bool(is_released(rec))", "return rec.get(\"state\") == \"MERGED\""),
     ("test_8_reserved_session_names_rejected", "reserved session names allowed",
      "or name in RESERVED_SESSIONS", ""),
+    ("test_ticket_from_ledger_beats_title", "ledger ticket ignored",
+     "if led and led.get(\"ticket\"):", "if False:"),
+    ("test_ticket_from_title_key", "title key not parsed",
+     "if m:\n        return m.group(1), \"title\"", "if False:\n        return m.group(1), \"title\""),
+    ("test_ticket_key_allows_lowercase_suffix", "regex forbids lowercase after the dash",
+     "[A-Z0-9]*-[A-Za-z0-9-]+):", "[A-Z0-9]*-[A-Z0-9-]+):"),
+    ("test_ticket_null_when_no_key", "unmatched title yields a bogus key",
+     "return None, None\n\n\ndef pr_item", "return \"UNKNOWN\", \"title\"\n\n\ndef pr_item"),
     ("test_5_output_validates_against_schema_v1", "required item field `error` dropped",
      "\"shared_with\": shared, \"error\": error}", "\"shared_with\": shared}"),
 ]
@@ -30,7 +38,7 @@ MUTANTS = [
 
 def run(case, binpath):
     env = dict(os.environ, CPZED_DELIVERABLES_BIN=binpath)
-    r = subprocess.run([sys.executable, "-m", "unittest", "test_deliverables.Acceptance." + case],
+    r = subprocess.run([sys.executable, "-m", "unittest", "test_deliverables.%s.%s" % ("Extras" if case.startswith("test_ticket") else "Acceptance", case)],
                        cwd=HERE, env=env, capture_output=True, text=True)
     return r.returncode == 0
 

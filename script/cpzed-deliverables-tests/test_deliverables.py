@@ -247,6 +247,25 @@ class Acceptance(Base):
 
 
 class Extras(Base):
+    def _ticket_item(self, title, ledger_ticket=None):
+        self.set_data({"prs": {"jclyons/zed#9": pr_node(9, title)}, "branches": {}})
+        entry = {"pr": 9, "sha": "h" * 40}
+        if ledger_ticket:
+            entry["ticket"] = ledger_ticket
+        with open(self.ledger, "w") as f:
+            json.dump({"prs": [entry]}, f)
+        self.run_cli("add", "pr", "9", "--session", "s")
+        return self.status("s")["items"][0]
+
+    def test_ticket_from_ledger_beats_title(self):
+        it = self._ticket_item("CPZED-TITLE: x", ledger_ticket="CPZED-30")
+        self.assertEqual((it["ticket"], it["source"]), ("CPZED-30", "ledger"))
+
+    def test_ticket_from_title_key(self):
+        it = self._ticket_item("CPZED-D1: deliverables collector (PR and branch)")
+        self.assertEqual((it["ticket"], it["source"]), ("CPZED-D1", "title"))
+
+
     def test_add_is_idempotent_and_rm(self):
         self.run_cli("add", "pr", "3", "--session", "s")
         self.run_cli("add", "pr", "3", "--session", "s")
@@ -254,6 +273,15 @@ class Extras(Base):
         self.assertEqual(len(json.loads(self.run_cli("list", "--session", "s", "--json").stdout)["items"]), 2)
         self.run_cli("rm", "3", "--session", "s")
         self.assertEqual([i["ref"] for i in json.loads(self.run_cli("list", "--session", "s", "--json").stdout)["items"]], ["zed:x"])
+
+    def test_ticket_key_allows_lowercase_suffix(self):
+        it = self._ticket_item("CPZED-W4b: thing")
+        self.assertEqual((it["ticket"], it["source"]), ("CPZED-W4b", "title"))
+
+    def test_ticket_null_when_no_key(self):
+        it = self._ticket_item("fix a thing: details")
+        self.assertIsNone(it["ticket"])
+        self.assertNotIn("source", it)
 
     def test_empty_manifest_status(self):
         out = self.status("nobody")
