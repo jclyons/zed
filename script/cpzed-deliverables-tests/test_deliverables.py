@@ -723,7 +723,8 @@ class Tree(Base):
         self.assertEqual(self.find(out, "b")["progress"], {"done": 0, "total": 1})
         self.assertEqual(self.find(out, "c")["progress"], {"done": 1, "total": 1})
         self.assertEqual(self.find(out, "w")["progress"], {"done": 2, "total": 3})
-        self.assertEqual(self.find(out, "a")["link"], {"kind": "ticket", "ref": "GLD-1"})
+        la = self.find(out, "a")["link"]  # D3 adds a read-only status next to kind/ref
+        self.assertEqual({k: la[k] for k in ("kind", "ref")}, {"kind": "ticket", "ref": "GLD-1"})
         # adding or removing a link never changes any progress number
         snap = json.dumps([(n["id"], n["progress"]) for n in (self.find(out, x) for x in "abcw")])
         for args in (("link", "b", "ticket", "GLD-7"), ("link", "a", "--rm"), ("link", "w", "--rm")):
@@ -999,3 +1000,142 @@ class Tree(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DocsAndJira(Tree):
+    """D3: doc deliverables (checkbox/decision counts) and read-only Jira link status. Fake acli/gh on PATH,
+    temp HOME; JIRA-PENDING.md is a temp file (CPZED_JIRA_PENDING), never the real one."""
+
+    def setUp(self):
+        super().setUp()
+        os.symlink(os.path.join(HERE, "fake-acli"), os.path.join(self.fakebin, "acli"))
+        self.acli_log = os.path.join(self.tmp, "acli.log")
+        self.acli_data = os.path.join(self.tmp, "acli-data.json")
+        self.pending = os.path.join(self.tmp, "JIRA-PENDING.md")
+        open(self.acli_log, "w").close()
+        with open(self.pending, "w") as f:
+            f.write("# pending\n1. COMMENT on CPZED-77: later\n")
+        self.set_acli({})
+        self.env.update({"FAKE_ACLI_LOG": self.acli_log, "FAKE_ACLI_DATA": self.acli_data,
+                         "CPZED_JIRA_PENDING": self.pending})
+        self.set_gh({})
+
+    def set_acli(self, d):
+        with open(self.acli_data, "w") as f:
+            json.dump(d, f)
+
+    def acli_calls(self):
+        return [l for l in open(self.acli_log).read().splitlines() if l]
+
+    def write_doc(self, name, text):
+        p = os.path.join(self.tmp, name)
+        with open(p, "w") as f:
+            f.write(text)
+        return p
+
+    def seed_task(self, *a):
+        self.ws("add", "w", "--title", "w")
+        self.task("t", "w", *a)
+
+    def test_doc_3_of_5_checkboxes(self):
+        p = self.write_doc("d.md", "# d\n- [x] a\n- [X] b\n* [x] c\n- [ ] d\n- [ ] e\n```\n- [x] fenced\n```\nnot - [x] a box\n")
+        self.seed_task("--deliverable", "doc:" + p)
+        t = self.find(self.tree("--all"), "t")
+        self.assertEqual(t["progress"], {"done": 3, "total": 5})
+        d = t["deliverables"][0]
+        self.assertEqual((d["kind"], d["ref"], d["state"], d["node"]), ("doc", p, "active", "t"))
+        self.assertEqual(d["checkboxes"], {"done": 3, "total": 5})
+
+    def test_doc_missing_is_blocked(self):
+        self.seed_task("--deliverable", "doc:" + os.path.join(self.tmp, "nope.md"))
+        t = self.find(self.tree("--all"), "t")
+        d = t["deliverables"][0]
+        self.assertEqual((d["state"], d["error"]), ("blocked", "file missing"))
+        self.assertEqual(t["progress"], {"done": 0, "total": 1})
+
+    def test_node_doc_field_and_decision_state(self):
+        p = self.write_doc("d.md", "- [x] a\n- [x] b\n- Q1 needs the user’s decision: x\n* Q2 Needs the user's decision\n- plain\n")
+        self.seed_task("--doc", p)
+        d = self.find(self.tree("--all"), "t")["deliverables"][0]
+        self.assertEqual((d["source"], d["decisions"], d["state"]), ("node", {"count": 2, "state": "pending"}, "active"))
+        self.run_cli("set", "doc", p, "--decision", "answered")
+        t = self.find(self.tree("--all"), "t")
+        self.assertEqual(t["deliverables"][0]["decisions"]["state"], "answered")
+        self.assertEqual((t["deliverables"][0]["state"], t["progress"]), ("done", {"done": 2, "total": 2}))
+        self.run_cli("set", "doc", p, "--decision", "pending")
+        self.assertEqual(self.find(self.tree("--all"), "t")["deliverables"][0]["decisions"]["state"], "pending")
+
+    def test_set_doc_unknown_path_refused(self):
+        self.seed_task()
+        r = self.run_cli("set", "doc", os.path.join(self.tmp, "x.md"), "--decision", "pending", check=False)
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_hanging_acli_is_unknown_within_10s(self):
+        self.seed_task("--link", "ticket:CPZED-5")
+        t0 = time.monotonic()
+        out = self.tree("--all", extra={"FAKE_ACLI_MODE": "hang"})
+        self.assertLess(time.monotonic() - t0, 10.5)
+        self.assertEqual(self.find(out, "t")["link"], {"kind": "ticket", "ref": "CPZED-5", "status": "unknown",
+                                                       "reason": "Jira unreachable"})
+        t1 = time.monotonic()  # backoff: a down Jira does not cost 10 s on every refresh
+        self.tree("--all", extra={"FAKE_ACLI_MODE": "hang"})
+        self.assertLess(time.monotonic() - t1, 5)
+        self.assertEqual(len(self.acli_calls()), 1)
+
+    def test_acli_missing_or_unauthorised_is_unknown(self):
+        self.seed_task("--link", "ticket:CPZED-5")
+        os.unlink(os.path.join(self.fakebin, "acli"))
+        self.assertEqual(self.find(self.tree("--all"), "t")["link"]["reason"], "Jira unreachable")
+        os.symlink(os.path.join(HERE, "fake-acli"), os.path.join(self.fakebin, "acli"))
+        out = self.tree("--all", "--refresh", extra={"FAKE_ACLI_MODE": "fail"})
+        self.assertEqual(self.find(out, "t")["link"]["status"], "unknown")
+
+    def test_jira_pending_key_is_todo_queued_without_acli(self):
+        self.seed_task("--link", "ticket:CPZED-77")
+        out = self.tree("--all")
+        self.assertEqual(self.find(out, "t")["link"], {"kind": "ticket", "ref": "CPZED-77", "status": "todo",
+                                                       "reason": "queued"})
+        self.assertEqual(self.acli_calls(), [])
+
+    def test_link_status_never_changes_progress(self):
+        self.ws("add", "w", "--title", "w")
+        self.task("a", "w", "--state", "queued")
+        self.task("b", "w", "--state", "queued", "--link", "ticket:CPZED-9")
+        self.set_acli({"CPZED-9": ["Done", "done"]})
+        out = self.tree("--all")
+        a, b = self.find(out, "a"), self.find(out, "b")
+        self.assertEqual(b["link"]["status"], "Done")
+        self.assertEqual(a["progress"], b["progress"])
+        self.assertEqual(b["progress"], {"done": 0, "total": 1})
+
+    def test_one_batched_call_cached_ttl_and_done_frozen(self):
+        self.ws("add", "w", "--title", "w")
+        self.task("a", "w", "--link", "ticket:CPZED-1")
+        self.task("b", "w", "--link", "ticket:CPZED-2")
+        self.set_acli({"CPZED-1": ["In Progress", "indeterminate"], "CPZED-2": ["Done", "done"]})
+        out = self.tree("--all")
+        self.assertEqual(self.find(out, "a")["link"]["status"], "In Progress")
+        self.assertEqual(self.find(out, "b")["link"]["status"], "Done")
+        self.assertEqual(len(self.acli_calls()), 1)
+        self.assertIn("CPZED-1,CPZED-2", self.acli_calls()[0])
+        self.tree("--all")
+        self.assertEqual(len(self.acli_calls()), 1)  # fresh: no new call
+        self.tree("--all", extra={"CPZED_DELIVERABLES_JIRA_TTL": "0"})
+        calls = self.acli_calls()
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("CPZED-2", calls[1].split("--fields")[0])  # Done is frozen, never re-asked
+        self.assertIn("CPZED-1", calls[1])
+
+    def test_failure_after_success_keeps_last_status_stale(self):
+        self.seed_task("--link", "ticket:CPZED-1")
+        self.set_acli({"CPZED-1": ["In Progress", "indeterminate"]})
+        self.tree("--all")
+        out = self.tree("--all", "--refresh", extra={"FAKE_ACLI_MODE": "fail"})
+        self.assertEqual(self.find(out, "t")["link"]["status"], "In Progress")
+        self.assertTrue(self.find(out, "t")["link"]["stale"])
+
+    def test_workstream_epic_link_gets_status_too(self):
+        self.ws("add", "w", "--title", "w")
+        self.run_cli("link", "w", "epic", "CPZED-1")
+        self.set_acli({"CPZED-1": ["To Do", "new"]})
+        self.assertEqual(self.find(self.tree("--all"), "w")["link"]["status"], "To Do")

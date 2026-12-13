@@ -16,6 +16,11 @@ D1c (independent hierarchy Workstream > Task > Item; each node may `link` to ONE
   cpzed-deliverables set ID [--title T] [--state S] [--parent P] | link ID KIND REF | link ID --rm
                      | key ID KEY [--rm] | own ID SESSION [--rm] | deliverable add|rm ID PR | node rm ID [--force]
   cpzed-deliverables tree --project P [--session ID ...] [--all] --json [--refresh]   (schema tree-v2)
+  cpzed-deliverables deliverable add ID doc:PATH | node doc: `set ID --doc PATH` (task/item) | set doc PATH --decision pending|answered
+  D3: a doc deliverable reports Markdown checkbox counts (`- [x]`/`- [ ]`) as progress, "needs the user's decision"
+  bullets as a decision count (manual `set doc PATH --decision` wins), a missing file as `blocked`. A node's Jira `link`
+  gets a read-only `status` via ONE batched `acli` call (hard 10 s timeout; failure -> status "unknown", reason
+  "Jira unreachable"; a key listed in JIRA-PENDING.md -> status "todo", reason "queued"); it never counts toward progress.
   Ids are short slugs (w1, deliv); link kinds: workstream epic, task ticket, item sub-task.
   A PR is a deliverable of a task/item: explicit (deliverable add) beats ledger key, then title key.
   States: queued | building | review | done | parked. The workstreams file is written ONLY by these verbs;
@@ -32,6 +37,9 @@ Environment (all optional; tests point them at a temp prefix):
   CPZED_SESSION, CPZED_DEFAULT_REPO (jclyons/zed), CPZED_LEDGER (merge-ledger.json),
   CPZED_ZED_GIT (bare repo for `zed:` branches), CPZED_BASE_REF (origin/main),
   CPZED_DELIVERABLES_TTL (120), CPZED_DELIVERABLES_LIST_TTL (600, `gh pr list` discovery), CPZED_PROJECT (cpzed), CPZED_DELIVERABLES_BUDGET (8 seconds of network per status),
+  CPZED_JIRA_PENDING (designs/JIRA-PENDING.md), CPZED_ACLI (acli binary, default `acli` on PATH),
+  CPZED_DELIVERABLES_JIRA_TIMEOUT (10 s), CPZED_DELIVERABLES_JIRA_TTL (600), CPZED_DELIVERABLES_JIRA_BACKOFF (120 s
+  without a new acli call after a failure; --refresh ignores it),
   CPZED_DELIVERABLES_TEST_HOLD_MS (test hook: sleep inside the add critical section).
 """
 import argparse
@@ -45,6 +53,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 VERSION = 1
@@ -739,8 +748,11 @@ def check_doc(doc, path):
         need(ln is None or (isinstance(ln, dict) and isinstance(ln.get("kind"), str) and isinstance(ln.get("ref"), str)),
              "%s: link is not null or {kind, ref}" % where)
         dl = n.get("deliverables", [])
-        need(isinstance(dl, list) and all(isinstance(d, dict) and isinstance(d.get("ref"), str) and d.get("kind") == "pr"
+        need(isinstance(dl, list) and all(isinstance(d, dict) and isinstance(d.get("ref"), str) and d.get("kind") in ("pr", "doc")
                                           for d in dl), "%s: bad deliverables" % where)
+        need(isinstance(n.get("doc", ""), str), "%s: doc is not a string" % where)
+        need(n.get("doc_decision") in (None, "pending", "answered"), "%s: bad doc_decision" % where)
+        need(all(d.get("decision") in (None, "pending", "answered") for d in dl), "%s: bad decision" % where)
         need(level != "workstream" or not dl, "%s: a workstream has no deliverables" % where)
         return where
 
@@ -820,6 +832,8 @@ def ws_mutate(args, fn):
 
 def need_id(s):
     i = str(s).strip().lower()
+    if i == "doc":
+        raise SystemExit("bad id 'doc' (reserved: `set doc PATH --decision ...`)")
     if not ID_RE.fullmatch(i):
         raise SystemExit("bad id %r (want a short slug: a-z 0-9 and '-', at most 40 chars, e.g. w1)" % s)
     return i
@@ -904,9 +918,25 @@ def uniq_add(lst, v, norm=lambda x: x):
         lst.append(v)
 
 
-def deliverable_holder(doc, ref):
+def norm_doc(ref):
+    ref = str(ref)
+    if ref.startswith("doc:"):
+        ref = ref[4:]
+    if not ref.strip():
+        raise SystemExit("bad doc path %r" % ref)
+    return os.path.abspath(os.path.expanduser(ref.strip()))
+
+
+def norm_deliverable(ref):
+    """'doc:<path>' -> ('doc', abs path); anything else is a PR ref."""
+    if str(ref).startswith("doc:"):
+        return "doc", norm_doc(ref)
+    return "pr", norm_pr(ref)
+
+
+def deliverable_holder(doc, ref, kind="pr"):
     for _, _, n in walk(doc):
-        if any(d["ref"] == ref for d in n.get("deliverables", [])):
+        if any(d["ref"] == ref and d.get("kind", "pr") == kind for d in n.get("deliverables", [])):
             return n
     return None
 
@@ -926,14 +956,16 @@ def apply_fields(doc, n, level, args):
     if args.link:
         kind, _, ref = args.link.partition(":")
         link = need_link(level, kind, ref)
-    refs = [norm_pr(r) for r in (args.deliverable or [])]
+    refs = [norm_deliverable(r) for r in (args.deliverable or [])]
     names_free(doc, keys + ([link["ref"]] if link else []), mine=n)
     if len({norm_key(x) for x in keys + ([link["ref"]] if link else [])}) != len(keys) + (1 if link else 0):
         raise SystemExit("a key or link is repeated")
-    for r in refs:
-        h = deliverable_holder(doc, r)
+    for k, r in refs:
+        h = deliverable_holder(doc, r, k)
         if h is not None and h is not n:
             raise SystemExit("%s is already a deliverable of %s" % (r, h["id"]))
+    if getattr(args, "doc", None):
+        n["doc"] = norm_doc(args.doc)
     if args.title:
         n["title"] = args.title
     if args.state:
@@ -944,8 +976,8 @@ def apply_fields(doc, n, level, args):
         uniq_add(n["owners"], need_session(s))
     if link:
         n["link"] = link
-    for r in refs:
-        uniq_add(n["deliverables"], {"kind": "pr", "ref": r}, lambda d: d["ref"] if isinstance(d, dict) else d)
+    for k, r in refs:
+        uniq_add(n["deliverables"], {"kind": k, "ref": r}, lambda d: (d.get("kind", "pr"), d["ref"]))
 
 
 def cmd_ws_add(args):
@@ -1061,7 +1093,34 @@ def cmd_item_add(args):
     ws_mutate(args, fn)
 
 
+def cmd_set_doc(args):
+    """`set doc PATH --decision pending|answered`: the manual decision state of a doc (every place it is used)."""
+    if not args.path or args.decision not in ("pending", "answered"):
+        raise SystemExit("set doc: want PATH --decision pending|answered")
+    path = norm_doc(args.path)
+
+    def fn(doc):
+        hit = 0
+        for _, _, n in walk(doc):
+            for d in n.get("deliverables", []):
+                if d.get("kind") == "doc" and d["ref"] == path:
+                    d["decision"] = args.decision
+                    hit += 1
+            if n.get("doc") and norm_doc(n["doc"]) == path:
+                n["doc_decision"] = args.decision
+                hit += 1
+        if not hit:
+            raise SystemExit("no node uses doc %s" % path)
+        return "doc %s decision %s (%d use%s)" % (path, args.decision, hit, "" if hit == 1 else "s")
+    ws_mutate(args, fn)
+
+
 def cmd_set(args):
+    if args.id == "doc":
+        return cmd_set_doc(args)
+    if args.decision or args.path:
+        raise SystemExit("--decision is only for `set doc PATH --decision ...`")
+
     def fn(doc):
         lv, par, n = need_node(doc, args.id)
         if args.state:
@@ -1074,11 +1133,16 @@ def cmd_set(args):
             if np is not par:
                 par["tasks" if lv == "task" else "items"].remove(n)
                 np["tasks" if lv == "task" else "items"].append(n)
-        for f in ("group", "doc"):
-            if getattr(args, f) is not None:
-                if lv != "workstream":
-                    raise SystemExit("--%s only applies to a workstream" % f)
-                n[f] = getattr(args, f)
+        if args.group is not None:
+            if lv != "workstream":
+                raise SystemExit("--group only applies to a workstream")
+            n["group"] = args.group
+        if args.doc is not None:
+            if lv == "workstream":
+                n["doc"] = args.doc
+            else:  # a task/item doc is a deliverable source: absolute path, one decision per use
+                n["doc"] = norm_doc(args.doc) if args.doc else ""
+                n.pop("doc_decision", None)
         if args.title:
             n["title"] = args.title
         if args.state:
@@ -1132,14 +1196,14 @@ def cmd_deliverable(args):
         lv, _, n = need_node(doc, args.id)
         if lv == "workstream":
             raise SystemExit("a workstream has no deliverables (put them on a task or item)")
-        ref = norm_pr(args.ref)
+        kind, ref = norm_deliverable(args.ref)
         if args.dcmd == "rm":
-            n["deliverables"] = [d for d in n["deliverables"] if d["ref"] != ref]
+            n["deliverables"] = [d for d in n["deliverables"] if not (d["ref"] == ref and d.get("kind", "pr") == kind)]
             return "removed deliverable %s from %s" % (ref, n["id"])
-        h = deliverable_holder(doc, ref)
+        h = deliverable_holder(doc, ref, kind)
         if h is not None and h is not n:
             raise SystemExit("%s is already a deliverable of %s" % (ref, h["id"]))
-        uniq_add(n["deliverables"], {"kind": "pr", "ref": ref}, lambda d: d["ref"])
+        uniq_add(n["deliverables"], {"kind": kind, "ref": ref}, lambda d: (d.get("kind", "pr"), d["ref"]))
         return "deliverable %s -> %s" % (ref, n["id"])
     ws_mutate(args, fn)
 
@@ -1204,6 +1268,214 @@ def discover(repos, now, deadline):
     return out, errors, stamps
 
 
+# ---------- docs (checkbox + decision counts) and Jira link status (D3) ----------
+
+CHECKBOX_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+\[([ xX])\](?:\s|$)")
+DECISION_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+.*needs\s+the\s+user['\u2019]?s\s+decision", re.I)
+
+
+def parse_doc(path):
+    """-> None when the file is missing/unreadable, else (checked, boxes, decision_bullets). Fenced code is ignored."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return None
+    checked = boxes = dec = 0
+    fence = None
+    for line in text.splitlines():
+        st = line.lstrip()
+        if st.startswith("```") or st.startswith("~~~"):
+            mark = st[:3]
+            fence = None if fence == mark else (fence or mark)
+            continue
+        if fence:
+            continue
+        m = CHECKBOX_RE.match(line)
+        if m:
+            boxes += 1
+            checked += m.group(1) != " "
+        if DECISION_RE.match(line):
+            dec += 1
+    return checked, boxes, dec
+
+
+def doc_item(path, node_id, source, manual):
+    """A doc deliverable, derived every time (a local stat + parse, never cached)."""
+    item = {"kind": "doc", "ref": path, "title": os.path.basename(path), "auto": False, "url": None,
+            "node": node_id, "source": source, "owners": [], "shared_with": [], "error": None, "ticket": None}
+    p = parse_doc(path)
+    if p is None:
+        item.update({"state": "blocked", "error": "file missing", "progress": {"done": 0, "total": 1},
+                     "steps": [{"label": "Written", "state": "blocked"},
+                               {"label": "Decisions answered", "state": "todo"}],
+                     "decisions": {"count": 0, "state": "none"}})
+        return item
+    checked, boxes, dec = p
+    dstate = manual or ("pending" if dec else "none")
+    answered = dstate != "pending"
+    progress = {"done": checked, "total": boxes} if boxes else {"done": 1 if answered else 0, "total": 1}
+    item["checkboxes"] = {"done": checked, "total": boxes}
+    item["decisions"] = {"count": dec, "state": dstate}
+    item["progress"] = progress
+    item["steps"] = [{"label": "Written", "state": "done"},
+                     {"label": "Decisions answered", "state": "done" if answered else "active"}]
+    complete = progress["done"] == progress["total"] and answered
+    item["state"] = "done" if complete else "active"
+    return item
+
+
+def node_docs(n):
+    """The doc items of a node: explicit doc deliverables plus its own `doc` field (source "node")."""
+    out, seen = [], set()
+    for d in n.get("deliverables", []):
+        if d.get("kind") == "doc" and d["ref"] not in seen:
+            seen.add(d["ref"])
+            out.append(doc_item(d["ref"], n["id"], "explicit", d.get("decision")))
+    if n.get("doc"):
+        path = norm_doc(n["doc"])
+        if path not in seen:
+            out.append(doc_item(path, n["id"], "node", n.get("doc_decision")))
+    return out
+
+
+def jira_pending_keys(refs):
+    """The refs that appear in JIRA-PENDING.md (writes not yet made to Jira): their ticket is `queued`."""
+    path = os.environ.get("CPZED_JIRA_PENDING") or os.path.join(home(), "code", "cpzed-sandbox", "designs",
+                                                                "JIRA-PENDING.md")
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return set()
+    return {r for r in refs if re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(r), text)}
+
+
+def jira_timeout():
+    return float(os.environ.get("CPZED_DELIVERABLES_JIRA_TIMEOUT", "10"))
+
+
+def acli_fetch(keys):
+    """ONE batched `acli` search for all keys, hard timeout. -> {key: {"status": name, "category": key|None}}.
+    Raises RuntimeError("Jira unreachable") for a missing, unauthorised, failing, hanging or garbled acli."""
+    argv = [os.environ.get("CPZED_ACLI") or "acli", "jira", "workitem", "search", "--jql",
+            "key in (%s)" % ",".join(sorted(keys)), "--fields", "key,status", "--limit", str(len(keys)), "--json"]
+    try:
+        p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             start_new_session=True)
+    except OSError:
+        raise RuntimeError("Jira unreachable")
+    try:
+        out, _ = p.communicate(timeout=jira_timeout())
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            os.killpg(p.pid, signal.SIGKILL)
+        with contextlib.suppress(Exception):
+            p.communicate(timeout=1)
+        raise RuntimeError("Jira unreachable")
+    if p.returncode != 0:
+        raise RuntimeError("Jira unreachable")
+    try:
+        data = json.loads(out)
+    except ValueError:
+        raise RuntimeError("Jira unreachable")
+    if isinstance(data, dict):
+        data = data.get("issues") or data.get("workItems") or data.get("items") or []
+    res = {}
+    for it in data if isinstance(data, list) else []:
+        if not isinstance(it, dict) or not isinstance(it.get("key"), str):
+            continue
+        st = (it.get("fields") or {}).get("status", it.get("status"))
+        cat = None
+        if isinstance(st, dict):
+            cat = (st.get("statusCategory") or {}).get("key") if isinstance(st.get("statusCategory"), dict) else None
+            st = st.get("name")
+        if isinstance(st, str) and st:
+            res[it["key"]] = {"status": st, "category": cat}
+    return res
+
+
+def jira_statuses(refs, force=False):
+    """-> {ref: {"status", "reason"?, "stale"?}} for Jira link refs; never raises, never counts toward progress.
+    JIRA-PENDING keys are `todo`/`queued` without any acli call. Cache: TTL 600 s, Done tickets frozen; after a
+    failure acli is not asked again for the backoff window (a down Jira must not cost 10 s per refresh)."""
+    out = {}
+    pending = jira_pending_keys(refs)
+    for r in pending:
+        out[r] = {"status": "todo", "reason": "queued"}
+    want = sorted(set(refs) - pending)
+    if not want:
+        return out
+    now = time.time()
+    t = float(os.environ.get("CPZED_DELIVERABLES_JIRA_TTL", "600"))
+    backoff = float(os.environ.get("CPZED_DELIVERABLES_JIRA_BACKOFF", "120"))
+    cache_path = os.path.join(ddir(), ".cache.json")
+    cache = read_json(cache_path, {})
+    cache = cache if isinstance(cache, dict) else {}
+    jc = cache.get("jira") if isinstance(cache.get("jira"), dict) else {}
+    meta = cache.get("meta") if isinstance(cache.get("meta"), dict) else {}
+
+    def entry(k):
+        e = jc.get(k)
+        return e if isinstance(e, dict) and isinstance(e.get("status"), str) else None
+
+    def fresh(k):
+        e = entry(k)
+        if not e:
+            return False
+        if e.get("category") == "done":
+            return True
+        return (not force) and now - e.get("fetched_at", 0) < t
+
+    need = [k for k in want if not fresh(k)]
+    failed = newly_failed = False
+    if need:
+        if not force and now - meta.get("jira_failed_at", 0) < backoff:
+            failed = True
+        else:
+            try:
+                got = acli_fetch(need)
+            except RuntimeError:
+                failed = newly_failed = True
+            else:
+                for k, v in got.items():
+                    jc[k] = {"fetched_at": now, "status": v["status"], "category": v["category"]}
+                for k in need:
+                    if k not in got:  # asked, not returned: no such ticket or no access
+                        jc.pop(k, None)
+                meta.pop("jira_failed_at", None)
+    if newly_failed:
+        meta["jira_failed_at"] = now
+    if need:
+        with locked(os.path.join(ddir(), ".cache.lock")):
+            disk = read_json(cache_path, {})
+            disk = disk if isinstance(disk, dict) else {}
+            disk.setdefault("version", 1)
+            disk.setdefault("refs", {})
+            dj = disk.setdefault("jira", {})
+            dj.update({k: v for k, v in jc.items() if k in need or k not in dj})
+            for k in need:
+                if k not in jc:
+                    dj.pop(k, None)
+            dm = disk.setdefault("meta", {})
+            if newly_failed:
+                dm["jira_failed_at"] = now
+            elif not failed:
+                dm.pop("jira_failed_at", None)
+            write_atomic(cache_path, disk)
+    for k in want:
+        e = entry(k)
+        if e and not (failed and k in need):
+            out[k] = {"status": e["status"]}
+        elif e:  # Jira unreachable: the last known status, marked stale
+            out[k] = {"status": e["status"], "stale": True}
+        elif failed:
+            out[k] = {"status": "unknown", "reason": "Jira unreachable"}
+        else:
+            out[k] = {"status": "unknown", "reason": "not found in Jira"}
+    return out
+
+
 # ---------- tree (schema tree-v2) ----------
 
 def pr_installed(item, tracking=True):
@@ -1233,6 +1505,17 @@ def cmd_tree(args):
     doc = load_ws(project)
     now = time.time()
     dl = Deadline(budget())
+    link_refs = sorted({n["link"]["ref"] for _, _, n in walk(doc) if n.get("link")})
+    jira = {}
+    jira_thread = None
+    if link_refs:  # concurrent with gh: the whole tree stays within max(gh budget, Jira timeout)
+        def run_jira():
+            try:
+                jira.update(jira_statuses(link_refs, bool(args.refresh)))
+            except Exception:  # a Jira problem never breaks the tree
+                jira.update({r: {"status": "unknown", "reason": "Jira unreachable"} for r in link_refs})
+        jira_thread = threading.Thread(target=run_jira, daemon=True)
+        jira_thread.start()
     mans = all_manifests()
     scope = []
     scope_resolved = {}  # input -> every identity it matches owners by
@@ -1267,6 +1550,8 @@ def cmd_tree(args):
     explicit = {}  # (repo, n) -> node holding it as an explicit deliverable
     for _, _, n in walk(doc):
         for dv in n.get("deliverables", []):
+            if dv.get("kind", "pr") != "pr":
+                continue
             k = split_pr(dv["ref"])
             explicit[k] = n
             cand.setdefault(k, "")
@@ -1440,9 +1725,13 @@ def cmd_tree(args):
         partial = bool(not args.all and len(children) != len(kids_src))
         prs = by_node.get(id(n), []) if (full or args.all) else []
         counted = [p for p in prs if p.get("counted", True)]
+        docs = node_docs(n) if level != "workstream" and (full or args.all) else []
         units = [c["progress"]["total"] and c["progress"]["done"] == c["progress"]["total"] for c in children]
         done = sum(1 for u in units if u) + sum(1 for p in counted if pr_installed(p, tracking))
         total = len(children) + len(counted)
+        for dc in docs:  # a doc contributes its checkboxes (or one unit); a missing doc is 0/1
+            done += dc["progress"]["done"]
+            total += dc["progress"]["total"]
         if not total:
             done, total = (1 if n.get("state") == "done" else 0), 1
         prog, reason = rollup(done, total, n.get("state", "queued"))
@@ -1452,7 +1741,9 @@ def cmd_tree(args):
         row = {"id": n["id"], "level": level, "title": n.get("title", ""), "state": n.get("state", "queued"),
                "owners": order(own), "link": n["link"], "keys": list(n["keys"]), "progress": prog,
                "mismatch": bool(reason) and not partial, "partial": partial,
-               "deliverables": prs, "children": children}
+               "deliverables": prs + docs, "children": children}
+        if n["link"]:  # read-only Jira status; never part of progress
+            row["link"] = dict(n["link"], **jira.get(n["link"]["ref"], {}))
         if level == "workstream":
             row["group"] = n.get("group") or ""
             row["doc"] = n.get("doc") or ""
@@ -1460,6 +1751,8 @@ def cmd_tree(args):
             row["mismatch_reason"] = reason
         return row
 
+    if jira_thread:
+        jira_thread.join()
     out_ws = [r for r in (build(w, "workstream", False) for w in doc["workstreams"] if shown(w)) if r]
     out = {"version": 2, "kind": "tree", "project": project, "as_of": iso(min(as_of)),
            "stale": bool(errors), "install_tracking": tracking,
@@ -1503,7 +1796,8 @@ def main(argv=None):
         p.add_argument("--key", action="append")
         p.add_argument("--owner", action="append")
         p.add_argument("--link", help="KIND:REF (workstream epic:KEY, task ticket:KEY, item sub-task:KEY)")
-        p.add_argument("--deliverable", action="append", help="a PR (n or owner/repo#n)")
+        p.add_argument("--deliverable", action="append", help="a PR (n or owner/repo#n) or doc:PATH")
+        p.add_argument("--doc", help="the node's doc (a doc deliverable)")
 
     t = sub.add_parser("tree")
     proj(t)
@@ -1553,6 +1847,8 @@ def main(argv=None):
     x.add_argument("id")
     x.add_argument("--title")
     x.add_argument("--state")
+    x.add_argument("path", nargs="?")
+    x.add_argument("--decision")
     x.add_argument("--parent")
     x.add_argument("--group")
     x.add_argument("--doc")

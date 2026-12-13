@@ -1,0 +1,17 @@
+#!/usr/bin/env python3
+"""Fake `acli` for cpzed-deliverables tests. Env: FAKE_ACLI_LOG (one line per call), FAKE_ACLI_MODE (hang | fail),
+FAKE_ACLI_DATA (json file {KEY: [status name, category key]}). Answers `acli jira workitem search --jql "key in (A,B)"`."""
+import json, os, re, sys, time
+with open(os.environ["FAKE_ACLI_LOG"], "a") as f:
+    f.write(" ".join(sys.argv[1:])[:400] + "\n")
+mode = os.environ.get("FAKE_ACLI_MODE")
+if mode == "hang":
+    time.sleep(60)
+if mode == "fail":
+    sys.stderr.write("unauthorized\n")
+    sys.exit(1)
+data = json.load(open(os.environ["FAKE_ACLI_DATA"]))
+jql = sys.argv[sys.argv.index("--jql") + 1]
+keys = re.search(r"key in \(([^)]*)\)", jql).group(1).split(",")
+print(json.dumps([{"key": k, "fields": {"status": {"name": data[k][0], "statusCategory": {"key": data[k][1]}}}}
+                  for k in keys if k in data]))
