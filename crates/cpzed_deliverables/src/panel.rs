@@ -263,6 +263,8 @@ impl DeliverablesPanel {
                     .id(SharedString::from(format!("node-{index}")))
                     .w_full()
                     .min_w_0()
+                    .flex_none()
+                    .debug_selector(|| format!("row-{index}"))
                     .py_0p5()
                     .pl(indent)
                     .pr_2()
@@ -394,6 +396,7 @@ impl DeliverablesPanel {
                 h_flex()
                     .id(SharedString::from(format!("pr-{index}")))
                     .w_full()
+                    .flex_none()
                     .gap_1p5()
                     .py_0p5()
                     .pl(px(8. + depth as f32 * 14. + 14.))
@@ -425,6 +428,7 @@ impl DeliverablesPanel {
             Row::UnfiledHeader { count, expanded } => h_flex()
                 .id("unfiled")
                 .w_full()
+                .flex_none()
                 .gap_1p5()
                 .py_0p5()
                 .px_2()
@@ -445,6 +449,7 @@ impl DeliverablesPanel {
             Row::Error { text } => h_flex()
                 .id("error")
                 .w_full()
+                .flex_none()
                 .gap_1p5()
                 .p_2()
                 .child(
@@ -737,6 +742,50 @@ mod tests {
                 title.right() <= count.left(),
                 "{width}px: title overlaps the right side"
             );
+        }
+    }
+
+    /// More rows than fit: the list scrolls, and no row is squashed (every row
+    /// keeps the height it has when the tree is short).
+    #[gpui::test]
+    async fn rows_keep_their_full_height_when_the_tree_is_taller_than_the_panel(
+        cx: &mut TestAppContext,
+    ) {
+        let workstreams: Vec<String> = (0..60)
+            .map(|i| {
+                format!(
+                    r#"{{"id":"w{i}","title":"Workstream {i}","state":"building","owners":["a","b"],"link":{{"kind":"epic","ref":"CPZED-{i}"}},"progress":{{"done":1,"total":3}},"mismatch":{},"deliverables":[],"children":[]}}"#,
+                    i % 2 == 0
+                )
+            })
+            .collect();
+        let tree = format!(
+            r#"{{"version":2,"workstreams":[{}]}}"#,
+            workstreams.join(",")
+        );
+        let (store, _, _) = setup(cx, move |_| Ok(tree.clone()));
+        let (panel, cx) =
+            cx.add_window_view(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
+        panel.update_in(cx, |panel, window, cx| panel.set_active(true, window, cx));
+        cx.run_until_parked();
+        cx.simulate_resize(gpui::size(px(360.), px(240.)));
+        cx.run_until_parked();
+        const ROWS: [&str; 8] = [
+            "row-0", "row-1", "row-2", "row-3", "row-4", "row-5", "row-6", "row-7",
+        ];
+        let mut height = |i: usize| cx.debug_bounds(ROWS[i]).map(|b| b.size.height);
+        // Rows alternate between "with a mismatch line" and "chips only"; compare like with like.
+        let (even, odd) = (height(0).expect("row 0"), height(1).expect("row 1"));
+        assert!(
+            even >= px(30.) && odd >= px(30.),
+            "rows squashed: {even:?} {odd:?}"
+        );
+        for i in 0..8 {
+            let got = height(i);
+            let want = if i % 2 == 0 { even } else { odd };
+            if let Some(got) = got {
+                assert_eq!(got, want, "row {i} has a different height");
+            }
         }
     }
 
