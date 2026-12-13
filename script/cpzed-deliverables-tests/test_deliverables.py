@@ -852,6 +852,57 @@ class Tree(Base):
         self.assertEqual(ws["progress"], {"done": 1, "total": 2})
         self.assertEqual((ws["state"], ws["mismatch"]), ("done", True))
 
+    # --- CPZED-D2c: attach ids / names / sessionIds all match owners (temp HOME, fake jobs dirs, fake gh) ---
+    def job(self, i, name=None, sid=None, raw=None):
+        d = os.path.join(self.home, ".claude", "jobs", i)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "state.json"), "w") as f:
+            f.write(raw if raw is not None else json.dumps({"name": name, "sessionId": sid}))
+
+    def d2c_setup(self):
+        self.ws("add", "deliv", "--title", "Deliverables")
+        self.task("d2b", "deliv", "--owner", "cpzed-d2b")
+
+    def d2c_ids(self, out):
+        return [w["id"] for w in out["workstreams"]]
+
+    def test_d2c_attach_id_matches_name_owner(self):
+        self.d2c_setup()
+        self.job("b18bc714", "cpzed-d2b", "b18bc714-1111-2222-3333-444444444444")
+        out = self.tree("--session", "b18bc714")
+        self.assertEqual(self.d2c_ids(out), ["deliv"])
+        self.assertIsNotNone(self.find(out, "d2b"))
+        self.assertIn("cpzed-d2b", out["scope"]["resolved"]["b18bc714"])
+
+    def test_d2c_name_still_works(self):
+        self.d2c_setup()
+        self.assertIsNotNone(self.find(self.tree("--session", "cpzed-d2b"), "d2b"))
+
+    def test_d2c_full_session_id_works(self):
+        self.d2c_setup()
+        sid = "b18bc714-1111-2222-3333-444444444444"
+        self.job("b18bc714", "cpzed-d2b", sid)
+        self.assertIsNotNone(self.find(self.tree("--session", sid), "d2b"))
+
+    def test_d2c_missing_or_garbled_state_matches_raw_only(self):
+        self.d2c_setup()
+        self.job("deadbeef", raw="{not json")
+        for i in ("deadbeef", "cafef00d"):
+            out = self.tree("--session", i)
+            self.assertEqual(self.d2c_ids(out), [])
+            self.assertEqual(out["scope"]["resolved"][i], [i])
+        self.job("raw12345", raw="[]")
+        self.assertEqual(self.tree("--session", "raw12345")["scope"]["resolved"]["raw12345"], ["raw12345"])
+
+    def test_d2c_two_ids_same_name_one_row_and_case_sensitive(self):
+        self.d2c_setup()
+        self.job("aaaaaaaa", "cpzed-d2b", "aaaaaaaa-0")
+        self.job("bbbbbbbb", "cpzed-d2b", "bbbbbbbb-0")
+        out = self.tree("--session", "aaaaaaaa", "--session", "bbbbbbbb")
+        self.assertEqual(self.d2c_ids(out), ["deliv"])
+        self.assertEqual(len(out["workstreams"][0]["children"]), 1)
+        self.assertEqual(self.d2c_ids(self.tree("--session", "CPZED-D2B")), [])
+
     def test_session_scope_includes_owned_nodes_and_partial_ancestors(self):
         self.ws("add", "a", "--title", "A")
         self.ws("add", "b", "--title", "B")
@@ -870,7 +921,7 @@ class Tree(Base):
                          [("a", True, [("a1", False, [])]), ("b", True, [("b1", True, ["b1x"])])])
         self.assertEqual(self.refs(self.find(out, "a1")), ["jclyons/zed#1", "jclyons/zed#4"])
         self.assertEqual(self.refs(self.find(out, "b1x")), ["jclyons/zed#2"])
-        self.assertEqual(out["scope"], {"sessions": ["one", "two"], "all": False})
+        self.assertEqual(out["scope"], {"sessions": ["one", "two"], "resolved": {"one": ["one"], "two": ["two"]}, "all": False})
         graphql = [c for c in self.gh_calls() if c.startswith("api graphql")]
         self.assertEqual(len(graphql), 1)
         for n in (3, 5):

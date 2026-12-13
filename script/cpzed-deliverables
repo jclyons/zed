@@ -186,6 +186,23 @@ def all_manifests():
     return out
 
 
+def job_identity(key):
+    """(name, sessionId) from ~/.claude/jobs/<id>/state.json for an 8-hex attach id or a full sessionId.
+    Missing or garbled state -> (None, None): the raw value then matches by itself only."""
+    if not re.match(r"^[A-Za-z0-9_-]+$", key or ""):
+        return None, None
+    for d in dict.fromkeys([key, key[:8]]):
+        st = read_json(os.path.join(home(), ".claude", "jobs", d, "state.json"), None)
+        if not isinstance(st, dict):
+            continue
+        sid = st.get("sessionId")
+        if d != key and sid != key:
+            continue
+        name = st.get("name")
+        return (name if isinstance(name, str) and name else None), (sid if isinstance(sid, str) and sid else None)
+    return None, None
+
+
 def resolve_session(key):
     if os.path.exists(manifest_path(key)):
         return key
@@ -1218,10 +1235,22 @@ def cmd_tree(args):
     dl = Deadline(budget())
     mans = all_manifests()
     scope = []
+    scope_resolved = {}  # input -> every identity it matches owners by
+    ordered = []   # scope names first when sorting owners
     for s in args.session or []:
         n = resolve_session(s)
         if n not in scope:
             scope.append(n)
+        jn, sid = job_identity(s)
+        members = []
+        for x in (s, n, jn, sid):
+            if x and x not in members:
+                members.append(x)
+        scope_resolved[s] = members
+        for x in [n] + members:
+            if x not in ordered:
+                ordered.append(x)
+    matchset = set(ordered)
 
     lists, errors, stamps = discover(list(doc["repos"]), now, dl)
     cand = {}      # (repo, n) -> title known before any GraphQL fetch
@@ -1261,7 +1290,7 @@ def cmd_tree(args):
 
     def order(names):
         names = set(names)
-        first = [s for s in scope if s in names]
+        first = [s for s in ordered if s in names]
         return first + sorted(names - set(first))
 
     kmap = {}  # normalised key / link ref -> (level, node)
@@ -1296,7 +1325,7 @@ def cmd_tree(args):
                 reason = "matches workstream %s only" % hit[1]["id"]
         return None, first[0], first[1], None, reason
 
-    mine = {k for k, ss in owners.items() if ss & set(scope)}
+    mine = {k for k, ss in owners.items() if ss & matchset}
     if not args.all:
         need_title = {k for k in mine if not titles.get(k)}
         if need_title:  # own PRs nobody listed: one fetch to learn their title (never forced)
@@ -1319,7 +1348,7 @@ def cmd_tree(args):
 
     # scope: a node is in scope when it (or a deliverable of it) is owned by a scoped session
     def self_in(n):
-        return bool(set(n["owners"]) & set(scope)) or any(k in mine for k in node_prs.get(id(n), []))
+        return bool(set(n["owners"]) & matchset) or any(k in mine for k in node_prs.get(id(n), []))
 
     include = {}  # id(node) -> "full" | "partial"
     def mark(n, children, full):
@@ -1434,7 +1463,7 @@ def cmd_tree(args):
     out_ws = [r for r in (build(w, "workstream", False) for w in doc["workstreams"] if shown(w)) if r]
     out = {"version": 2, "kind": "tree", "project": project, "as_of": iso(min(as_of)),
            "stale": bool(errors), "install_tracking": tracking,
-           "scope": {"sessions": scope, "all": bool(args.all)},
+           "scope": {"sessions": scope, "resolved": scope_resolved, "all": bool(args.all)},
            "workstreams": out_ws, "unfiled": unfiled}
     if errors:
         out["errors"] = errors
