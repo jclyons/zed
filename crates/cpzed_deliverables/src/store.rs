@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use gpui::{App, AppContext as _, Context, Entity, EntityId, Global, Task};
@@ -92,6 +92,8 @@ pub struct DeliverablesStore {
     rendered: bool,
     run: Option<Task<()>>,
     ticker: Option<Task<()>>,
+    /// A start deferred because a row-chip run was in flight.
+    ticker_retry: Option<Task<()>>,
 }
 
 struct GlobalStore(Entity<DeliverablesStore>);
@@ -130,6 +132,7 @@ impl DeliverablesStore {
             rendered: false,
             run: None,
             ticker: None,
+            ticker_retry: None,
         });
         cx.set_global(GlobalStore(store.clone()));
         store
@@ -137,6 +140,10 @@ impl DeliverablesStore {
 
     pub fn is_running(&self) -> bool {
         self.gate.is_running()
+    }
+
+    pub fn try_global(cx: &App) -> Option<Entity<Self>> {
+        cx.try_global::<GlobalStore>().map(|g| g.0.clone())
     }
 
     fn scope_of(&self, panel: EntityId) -> Scope {
@@ -262,6 +269,16 @@ impl DeliverablesStore {
     fn start_run(&mut self, trigger: Trigger, only: Option<Scope>, cx: &mut Context<Self>) {
         // The timer only keeps polling while a panel is really drawn.
         if trigger == Trigger::Tick && !self.rendered {
+            return;
+        }
+        // One collector run at a time app-wide: a row-chip run in flight goes first.
+        if crate::row_chips::chips_running(cx) {
+            let retry = only.clone();
+            self.ticker_retry = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                this.update(cx, |this, cx| this.start_run(trigger, retry, cx))
+                    .ok();
+            }));
             return;
         }
         let now = (self.clock)();

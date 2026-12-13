@@ -265,6 +265,15 @@
         }
       }
     },
+    "deliverables": {
+      "type": "object",
+      "properties": {
+        "row_chip": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
     "badges": {
       "type": "object",
       "properties": {

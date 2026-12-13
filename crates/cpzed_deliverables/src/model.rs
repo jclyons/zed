@@ -163,6 +163,9 @@ pub struct Node {
     pub owners: Vec<String>,
     #[serde(default)]
     pub link: Option<Link>,
+    /// Ticket keys and aliases of the node (the first is its Jira-style key).
+    #[serde(default)]
+    pub keys: Vec<String>,
     #[serde(default)]
     pub progress: Progress,
     #[serde(default)]
@@ -193,6 +196,16 @@ pub struct Tree {
     pub workstreams: Vec<Node>,
     #[serde(default)]
     pub unfiled: Vec<Deliverable>,
+    #[serde(default)]
+    pub scope: Option<ScopeInfo>,
+}
+
+/// The collector's `scope` block: for each `--session` input, every identity
+/// (session name, id, attach id) a node's `owners` may name it by.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct ScopeInfo {
+    #[serde(default)]
+    pub resolved: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 fn default_true() -> bool {
@@ -229,6 +242,7 @@ impl Tree {
             install_tracking: true,
             workstreams: Vec::new(),
             unfiled: Vec::new(),
+            scope: None,
         }
     }
 
