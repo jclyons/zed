@@ -285,6 +285,16 @@
         },
         "ref": {
           "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "description": "read-only Jira status name; 'unknown' (reason 'Jira unreachable'), 'todo' (reason 'queued'). Never counts toward progress"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "stale": {
+          "type": "boolean"
         }
       }
     },
@@ -359,13 +369,99 @@
         "deliverables": {
           "type": "array",
           "items": {
-            "$ref": "#/$defs/pr"
+            "$ref": "#/$defs/deliverable"
           }
         },
         "children": {
           "type": "array",
           "items": {
             "$ref": "#/$defs/node"
+          }
+        }
+      }
+    },
+    "deliverable": {
+      "type": "object",
+      "required": [
+        "kind",
+        "ref",
+        "title",
+        "progress",
+        "state",
+        "steps",
+        "node",
+        "error"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "pr",
+            "doc"
+          ]
+        },
+        "ref": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "progress": {
+          "$ref": "#/$defs/progress"
+        },
+        "state": {
+          "$ref": "#/$defs/state"
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/step"
+          }
+        },
+        "node": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "explicit",
+            "ledger",
+            "title",
+            "manifest",
+            "node"
+          ]
+        },
+        "checkboxes": {
+          "$ref": "#/$defs/progress"
+        },
+        "decisions": {
+          "type": "object",
+          "required": [
+            "count",
+            "state"
+          ],
+          "properties": {
+            "count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "state": {
+              "type": "string",
+              "enum": [
+                "pending",
+                "answered",
+                "none"
+              ]
+            }
           }
         }
       }
