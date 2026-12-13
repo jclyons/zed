@@ -7,6 +7,44 @@ use gpui::{AnyElement, App, Hsla, IntoElement, ParentElement, SharedString, Styl
 use theme::{ActiveTheme as _, StatusColors, ThemeColors};
 use ui::{Tooltip, prelude::*};
 
+/// D7: this sidebar wants task chips while it is open and `deliverables.row_chip`
+/// is on; repaints `cx`'s entity when the chips change.
+pub(crate) fn init_task_chips<T: 'static>(
+    multi_workspace: &gpui::Entity<workspace::MultiWorkspace>,
+    cx: &mut gpui::Context<T>,
+) {
+    let chips = cpzed_deliverables::RowChipStore::global(cx);
+    let weak = multi_workspace.downgrade();
+    chips.update(cx, |store, _| {
+        store.add_source(Box::new(move |cx| {
+            let multi_workspace = weak.upgrade()?;
+            Some(
+                multi_workspace.read(cx).sidebar_open()
+                    && agent_ui::lifecycle_config::settings(cx).deliverables_row_chip,
+            )
+        }));
+    });
+    cx.observe(&chips, |_, _, cx| cx.notify()).detach();
+}
+
+/// D7: the task chip of a terminal row, from the row's saved `claude attach <id>`.
+/// Plain terminals, ssh attaches and a turned-off setting have none. The setting is
+/// read by the store's own poll (not per row per render). Drawing a row also tells
+/// the store its id is on screen.
+pub(crate) fn task_chip(id: agent_ui::TerminalId, cx: &App) -> Option<cpzed_deliverables::RowChip> {
+    let store = cpzed_deliverables::RowChipStore::try_global(cx)?;
+    let store = store.read(cx);
+    if !store.is_enabled() {
+        return None;
+    }
+    let command = agent_ui::terminal_restore_store::TerminalRestoreStore::try_global(cx)?
+        .read(cx)
+        .state(&id.to_key_string())
+        .init_command?;
+    let attach = agent_ui::terminal_restore::attach_target(&command)?;
+    store.chip_for(attach)
+}
+
 /// Same cap as `cli::MAX_BADGES` (the CLI validates; this guards a hand-edited store).
 pub(crate) const MAX_CHIPS: usize = 4;
 
@@ -20,6 +58,8 @@ pub(crate) enum ChipKind {
     Fable,
     Haiku,
     Rc,
+    /// The task chip of a row (D7).
+    Task,
     Other,
 }
 
@@ -48,6 +88,7 @@ pub(crate) fn chip_accent(kind: ChipKind, colors: &ThemeColors) -> Hsla {
         ChipKind::Fable => colors.terminal_ansi_cyan,
         ChipKind::Haiku => colors.terminal_ansi_green,
         ChipKind::Rc => colors.terminal_ansi_yellow,
+        ChipKind::Task => colors.text_accent,
     }
 }
 
@@ -183,6 +224,25 @@ fn chip(text: SharedString, kind: ChipKind, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+/// The task chip: a normal chip with a tooltip naming the nodes.
+fn task_chip_element(text: String, tooltip: String, cx: &App) -> AnyElement {
+    let colors = cx.theme().colors();
+    div()
+        .id("task-chip")
+        .px_1()
+        .rounded_sm()
+        .border_1()
+        .border_color(chip_border(ChipKind::Task, colors))
+        .bg(chip_fill(ChipKind::Task, colors))
+        .child(
+            Label::new(SharedString::from(text))
+                .size(LabelSize::XSmall)
+                .color(Color::Custom(chip_text(ChipKind::Task, colors))),
+        )
+        .tooltip(Tooltip::text(tooltip))
+        .into_any_element()
+}
+
 /// Solid square-cornered chip: element_selected fill, border, text.
 fn child_count_chip(count: usize, cx: &App) -> AnyElement {
     let colors = cx.theme().colors();
@@ -268,12 +328,16 @@ pub(crate) struct TrailingRow<'a> {
     pub child_count: usize,
     pub glyph: Option<SharedString>,
     pub state: Option<SessionState>,
+    /// The task chip (D7), dropped first when the four badge slots are taken.
+    pub task: Option<&'a cpzed_deliverables::RowChip>,
 }
 
 /// One piece of the trailing area, left to right.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Part {
     Chip(String),
+    /// The task chip: text and tooltip.
+    Task(String, String),
     ChildCount(usize),
     Pending(usize),
     /// The status glyph: always last, i.e. at the right edge of the tile.
@@ -286,6 +350,12 @@ impl TrailingRow<'_> {
             .into_iter()
             .map(Part::Chip)
             .collect();
+        // The max-4 chip rule counts this chip too, and it is dropped first.
+        if let Some(task) = self.task
+            && parts.len() < MAX_CHIPS
+        {
+            parts.push(Part::Task(task.text.clone(), task.tooltip.clone()));
+        }
         if self.child_count > 0 {
             parts.push(Part::ChildCount(self.child_count));
         }
@@ -313,6 +383,7 @@ pub(crate) fn render_trailing(row: &TrailingRow<'_>, cx: &App) -> Option<AnyElem
             .children(parts.into_iter().filter_map(|part| {
                 match part {
                     Part::Chip(text) => Some(chip(text.clone().into(), ChipKind::of(&text), cx)),
+                    Part::Task(text, tooltip) => Some(task_chip_element(text, tooltip, cx)),
                     Part::ChildCount(count) => Some(child_count_chip(count, cx)),
                     Part::Pending(count) => pending_badge(count, cx),
                     Part::Glyph(glyph) => Some(
@@ -374,7 +445,7 @@ mod tests {
         all
     }
 
-    const KINDS: [ChipKind; 8] = [
+    const KINDS: [ChipKind; 9] = [
         ChipKind::Bg,
         ChipKind::Fg,
         ChipKind::Opus,
@@ -382,6 +453,7 @@ mod tests {
         ChipKind::Fable,
         ChipKind::Haiku,
         ChipKind::Rc,
+        ChipKind::Task,
         ChipKind::Other,
     ];
 
@@ -563,6 +635,51 @@ mod tests {
         assert!(visible_badges(&[]).is_empty());
     }
 
+    fn task(text: &str) -> cpzed_deliverables::RowChip {
+        cpzed_deliverables::RowChip {
+            text: text.into(),
+            tooltip: format!("{text}: a task"),
+        }
+    }
+
+    #[test]
+    fn task_chip_follows_the_badges_and_is_dropped_first_at_four() {
+        let chip = task("d7");
+        let few: Vec<String> = vec!["bg".into(), "opus".into()];
+        let mut with_task = row(&few, 1, 0, Some("✳"));
+        with_task.task = Some(&chip);
+        assert_eq!(
+            with_task.parts(),
+            [
+                Part::Chip("bg".into()),
+                Part::Chip("opus".into()),
+                Part::Task("d7".into(), "d7: a task".into()),
+                Part::ChildCount(1),
+                Part::Glyph("✳".into()),
+            ]
+        );
+        // Four badges fill the max-4 chip slots: the task chip is the one dropped.
+        let full: Vec<String> = ["a", "b", "c", "d", "e"].map(String::from).to_vec();
+        let mut crowded = row(&full, 0, 0, None);
+        crowded.task = Some(&chip);
+        let parts = crowded.parts();
+        assert_eq!(parts.len(), 4);
+        assert!(!parts.iter().any(|part| matches!(part, Part::Task(..))));
+        // Three badges leave one slot for it.
+        let three: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
+        let mut room = row(&three, 0, 0, None);
+        room.task = Some(&chip);
+        assert_eq!(room.parts().len(), 4);
+    }
+
+    #[test]
+    fn task_chip_alone_is_a_row_with_one_part() {
+        let chip = task("d7");
+        let mut only = row(&[], 0, 0, None);
+        only.task = Some(&chip);
+        assert_eq!(only.parts(), [Part::Task("d7".into(), "d7: a task".into())]);
+    }
+
     #[test]
     fn child_tooltip_pluralizes() {
         assert_eq!(child_tooltip(1), "1 child thread");
@@ -590,6 +707,7 @@ mod tests {
             child_count,
             glyph: glyph.map(|g| g.to_string().into()),
             state: None,
+            task: None,
         }
     }
 

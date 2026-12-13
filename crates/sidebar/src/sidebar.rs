@@ -1064,6 +1064,8 @@ impl Sidebar {
             cx.observe(&restore, |_, _, cx| cx.notify()).detach();
         }
 
+        badges_ui::init_task_chips(&multi_workspace, cx);
+
         let channels_with_threads = channels_with_threads(cx);
         cx.spawn(async move |this, cx| {
             let channels = channels_with_threads.await;
@@ -6941,8 +6943,10 @@ impl Sidebar {
             .row_layout
             .get(&hierarchy_ui::terminal_key(terminal.metadata.terminal_id))
             .map_or(0, |layout| layout.child_count);
+        let task_chip = badges_ui::task_chip(terminal.metadata.terminal_id, cx);
         let trailing = badges_ui::render_trailing(
             &badges_ui::TrailingRow {
+                task: task_chip.as_ref(),
                 badges: &badges,
                 pending,
                 child_count,

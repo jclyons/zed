@@ -92,6 +92,7 @@ pub fn defaults() -> Value {
             "sync_config": true
         },
         "badges": { "heal": true, "grace_polls": 3 },
+        "deliverables": { "row_chip": true },
         "titles": { "follow_session_name": true },
         "stop": { "timeout_s": 10, "verify_s": 5 },
         "close_stale": { "min_stale_s": 120, "boot_grace_s": 600, "skip_keep_list": true },
@@ -515,6 +516,8 @@ pub struct Settings {
     /// `titles.follow_session_name`: an attach thread's uncustomised title
     /// follows a rename of its session.
     pub titles_follow_session_name: bool,
+    /// `deliverables.row_chip`: the task chip on terminal thread rows.
+    pub deliverables_row_chip: bool,
     /// `stop.timeout_s`: how long `claude stop` may take (`--agent-stop`).
     pub stop_timeout: Duration,
     /// `stop.verify_s`: how long to wait for the stopped row to disappear.
@@ -580,6 +583,9 @@ impl Settings {
             badges_heal: effective["badges"]["heal"].as_bool().unwrap_or(true),
             badges_grace_polls: number("badges", "grace_polls").min(1000) as u32,
             titles_follow_session_name: effective["titles"]["follow_session_name"]
+                .as_bool()
+                .unwrap_or(true),
+            deliverables_row_chip: effective["deliverables"]["row_chip"]
                 .as_bool()
                 .unwrap_or(true),
             stop_timeout: Duration::from_secs(number("stop", "timeout_s")),
@@ -829,6 +835,7 @@ mod tests {
         let settings = Settings::default();
         assert!(settings.enabled && !settings.dry_run);
         assert!(settings.titles_follow_session_name);
+        assert!(settings.deliverables_row_chip);
         assert_eq!(settings.poll, crate::terminal_attention::POLL_INTERVAL);
         assert_eq!(
             settings.stale_debounce_polls,
