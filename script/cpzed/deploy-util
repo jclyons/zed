@@ -478,6 +478,48 @@ def eligible(repo, ledger_path, ghcmd, base="fork/main", deployed=None, quiet_s=
 
 # ---------------------------------------------------------------- main ----
 
+def install_collector(repo, commit, dest, linkdir):
+    """Copy script/cpzed-deliverables as of COMMIT to DEST and point LINKDIR/cpzed-deliverables at it.
+    0 ok | 1 the commit has no collector | 3 a regular file already owns the link name (left alone)."""
+    import subprocess
+    r = subprocess.run(["git", "-C", repo, "show", "%s:script/cpzed-deliverables" % commit], capture_output=True)
+    if r.returncode != 0 or not r.stdout:
+        print("no script/cpzed-deliverables in %s" % commit[:7], file=sys.stderr); return 1
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    try:
+        same = open(dest, "rb").read() == r.stdout and os.access(dest, os.X_OK)
+    except OSError:
+        same = False
+    if not same:
+        tmp = dest + ".new.%d" % os.getpid()
+        with open(tmp, "wb") as f:
+            f.write(r.stdout)
+        os.chmod(tmp, 0o755); os.replace(tmp, dest)
+    link = os.path.join(linkdir, "cpzed-deliverables")
+    if os.path.lexists(link) and not os.path.islink(link):
+        print("%s exists and is not a symlink; left alone" % link, file=sys.stderr); return 3
+    if os.path.islink(link) and os.readlink(link) == dest:
+        return 0
+    os.makedirs(linkdir, exist_ok=True)
+    tmp = link + ".new.%d" % os.getpid()
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    os.symlink(dest, tmp); os.replace(tmp, link)
+    return 0
+
+
+def write_deployed(path, commit, version, host):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".new.%d" % os.getpid()
+    with open(tmp, "w") as f:
+        json.dump({"commit": commit, "version": version, "at": int(time.time()), "host": host}, f)
+        f.write("\n")
+    os.replace(tmp, path)
+    return 0
+
+
 def main(a):
     if len(a) < 2:
         print(__doc__); return 2
@@ -549,6 +591,10 @@ def main(a):
         for k in ("quiet_s", "now", "window"):
             if k in kw: kw[k] = int(kw[k])
         return eligible(a[1], a[2], a[3], **kw)
+    if c == "install-collector":
+        return install_collector(a[1], a[2], a[3], a[4])
+    if c == "write-deployed":
+        return write_deployed(a[1], a[2], a[3], a[4])
     if c == "json-count":
         try:
             d = json.load(open(a[1]))

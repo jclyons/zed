@@ -242,6 +242,15 @@ do_rollback() { # reason ; never returns
   exit 40
 }
 
+install_tracking() { # sha app: after a PASSED health check only; never fails the deploy (the app is already live)
+  local sha=$1 app=$2 ver rc
+  util install-collector "$REPO" "$sha" "$HOME_DIR/bin/cpzed-deliverables" "$LOCAL_BIN_DIR"; rc=$?
+  case $rc in 0) ;; 3) notify warn "CPZed deploy: $LOCAL_BIN_DIR/cpzed-deliverables is a regular file; left alone, the Deliverables panel may use an old collector";;
+    *) log "collector install skipped (rc $rc)";; esac
+  ver=$(python3 -I -c 'import plistlib,sys;print(plistlib.load(open(sys.argv[1],"rb")).get("CFBundleShortVersionString",""))' "$app/Contents/Info.plist" 2>/dev/null)
+  util write-deployed "$DELIV_DIR/deployed.json" "$sha" "$ver" "$(hostname -s)" || log "deployed.json write failed"
+}
+
 run_pipeline() { # args: [--first-swap]
   local first=0
   [[ "${1:-}" == --first-swap ]] && first=1
@@ -449,6 +458,7 @@ run_pipeline() { # args: [--first-swap]
   rm_in "$STAGE_DIR/CPZed.app" "$STAGE_DIR" 2>/dev/null || true
   st_hist "{\"kind\":\"deploy\",\"n\":$n,\"sha\":\"$target\",\"at\":$(ts)}"
   st_set deployed_sha "$target"; st_set phase done; st_del failed_sha
+  install_tracking "$target" "$APP" || true
   local prompts=""
   grep -q '^prompts_pending=1' <<<"$hout" && prompts=$'\nKeychain/privacy prompts pending: answer Always Allow, or re-sign in.'
   local fs=""

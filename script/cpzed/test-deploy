@@ -56,6 +56,7 @@ newenv() { # name
   portn=$((portn + 1)); PORT=$((47100 + portn * 3 + $$ % 97 * 40))
   while lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; do PORT=$((PORT + 1)); done
   export CPZED_TEST_PREFIX=$E CPZED_HOME_DIR=$E/home CPZED_APP_DIR=$E/apps CPZED_DATA_DIR=$E/data CPZED_CONF_DIR=$E/conf
+  export CPZED_LOCAL_BIN_DIR=$E/localbin CPZED_DELIVERABLES_DIR=$E/deliv
   export CPZED_PORT=$PORT CPZED_ZED_LOG=$E/Zed.log CPZED_REPO=$E/repo CPZED_LEDGER=$E/ledger.json
   export CPZED_QUIT_CMD="$E/bin/quit" CPZED_OPEN_CMD="$E/bin/open" CPZED_NOTIFY_CMD="$E/bin/notify"
   export CPZED_SIGN_CMD="$E/bin/sign" CPZED_VERIFY_CMD="$E/bin/verify" CPZED_SELFCHECK_CMD="$E/bin/selfcheck"
@@ -590,7 +591,7 @@ sc_backup_which() {
 sc_override_refusal() { # B1: outside a confined test run, NO test/override variable is honored; refuse to start
   newenv ovr; mkdir -p "$E/fakehome"
   local v scripts="deploy gate health which backup" sc out rc
-  local vars="CPZED_GH_CMD CPZED_HID_IDLE_CMD CPZED_SELFCHECK_CMD CPZED_VERIFY_CMD CPZED_SIGN_CMD CPZED_BUNDLE_CMD CPZED_QUIT_CMD CPZED_OPEN_CMD CPZED_LSREGISTER_CMD CPZED_NOTIFY_CMD CPZED_LEDGER CPZED_REPO CPZED_BUILD_WT CPZED_COALESCE_S CPZED_MIN_INTERVAL_S CPZED_MAX_PER_DAY CPZED_HOME_DIR CPZED_APP_DIR CPZED_DATA_DIR CPZED_PORT CPZED_ZED_LOG CPZED_GATE_INTERVAL_S CPZED_HID_MIN_S CPZED_QUIESCENT_MAX_S CPZED_TEST_THREADS CPZED_TEST_SHA"
+  local vars="CPZED_GH_CMD CPZED_HID_IDLE_CMD CPZED_SELFCHECK_CMD CPZED_VERIFY_CMD CPZED_SIGN_CMD CPZED_BUNDLE_CMD CPZED_QUIT_CMD CPZED_OPEN_CMD CPZED_LSREGISTER_CMD CPZED_NOTIFY_CMD CPZED_LEDGER CPZED_REPO CPZED_BUILD_WT CPZED_COALESCE_S CPZED_MIN_INTERVAL_S CPZED_MAX_PER_DAY CPZED_HOME_DIR CPZED_APP_DIR CPZED_DATA_DIR CPZED_LOCAL_BIN_DIR CPZED_DELIVERABLES_DIR CPZED_PORT CPZED_ZED_LOG CPZED_GATE_INTERVAL_S CPZED_HID_MIN_S CPZED_QUIESCENT_MAX_S CPZED_TEST_THREADS CPZED_TEST_SHA"
   for v in $vars; do
     out=$(env -i PATH="$PATH" HOME="$E/fakehome" "$v=/bin/true" "$D/deploy" status 2>&1); rc=$?
     ck "override-refused-alone:$v" "$rc" 2
@@ -605,7 +606,7 @@ sc_override_refusal() { # B1: outside a confined test run, NO test/override vari
   out=$(env -i PATH="$PATH" HOME="$E/fakehome" CPZED_TEST_PREFIX= "$D/deploy" status 2>&1); ck empty-test-prefix-refused "$?" 2
   out=$(env -i PATH="$PATH" HOME="$E/fakehome" CPZED_TEST_PREFIX=/Applications "$D/deploy" status 2>&1); ck prefix-applications-refused "$?" 99
   out=$(env -i PATH="$PATH" HOME="$E/fakehome" CPZED_TEST_PREFIX=/applications "$D/deploy" status 2>&1); ck prefix-applications-lowercase-refused "$?" 99
-  out=$(env -i PATH="$PATH" HOME="$E/fakehome" CPZED_TEST_PREFIX="$E/nope" CPZED_PORT=47998 CPZED_HOME_DIR="$E/nope/h" CPZED_APP_DIR="$E/nope/a" CPZED_DATA_DIR="$E/nope/d" CPZED_CONF_DIR="$E/nope/c" CPZED_QUIT_CMD=/bin/true CPZED_OPEN_CMD=/bin/true CPZED_NOTIFY_CMD=/bin/true "$D/deploy" status 2>&1); ck prefix-nonexistent-refused "$?" 99
+  out=$(env -i PATH="$PATH" HOME="$E/fakehome" CPZED_TEST_PREFIX="$E/nope" CPZED_PORT=47998 CPZED_HOME_DIR="$E/nope/h" CPZED_APP_DIR="$E/nope/a" CPZED_DATA_DIR="$E/nope/d" CPZED_CONF_DIR="$E/nope/c" CPZED_LOCAL_BIN_DIR="$E/nope/lb" CPZED_DELIVERABLES_DIR="$E/nope/dl" CPZED_QUIT_CMD=/bin/true CPZED_OPEN_CMD=/bin/true CPZED_NOTIFY_CMD=/bin/true "$D/deploy" status 2>&1); ck prefix-nonexistent-refused "$?" 99
   out=$(env -i PATH="$PATH" HOME="$E/fakehome" CPZED_IDENTITY=Someone "$D/deploy" status 2>&1); ck identity-var-allowed "$?" 0
 }
 
@@ -737,7 +738,7 @@ sc_prefix_s5() { # S5 + N11: the test prefix must be fresh, under a temp root, a
   newenv pfx; mkdir -p "$E/fakehome/Library/Application Support" "$E/fakehome/.config"
   local p rc notemp
   pf() { # prefix [port]
-    local pr=$1; env -i PATH="$PATH" HOME="$E/fakehome" ${TMPDIR:+TMPDIR="$TMPDIR"} CPZED_TEST_PREFIX="$pr" CPZED_HOME_DIR="$pr/h" CPZED_APP_DIR="$pr/a" CPZED_DATA_DIR="$pr/d" CPZED_CONF_DIR="$pr/c" \
+    local pr=$1; env -i PATH="$PATH" HOME="$E/fakehome" ${TMPDIR:+TMPDIR="$TMPDIR"} CPZED_TEST_PREFIX="$pr" CPZED_HOME_DIR="$pr/h" CPZED_APP_DIR="$pr/a" CPZED_DATA_DIR="$pr/d" CPZED_CONF_DIR="$pr/c" CPZED_LOCAL_BIN_DIR="$pr/lb" CPZED_DELIVERABLES_DIR="$pr/dl" \
       ${2:+CPZED_PORT=$2} CPZED_QUIT_CMD=/bin/true CPZED_OPEN_CMD=/bin/true CPZED_NOTIFY_CMD=/bin/true "$D/deploy" status >/dev/null 2>&1
   }
   mkdir -p "$E/ok"; pf "$E/ok" 47999; ck prefix-fresh-temp-dir-ok "$?" 0
@@ -913,6 +914,77 @@ sc_signal_s1_s2() { # round 4: TERM during the quit wait; TERM during a slow swa
   poll 30 test -n "$(port_up)"; ck signal-in-swap-editor-up "$(port_up | wc -l | tr -d ' ')" 1; kill_dummy
 }
 
+# ---- CPZED-D1d: a successful install puts the collector on PATH and records what is installed ----
+# Temp prefix only: the symlink dir, the deliverables dir and the CPZed home are all under $E.
+stage_collector() { # stage (not commit) the real collector so the next mkpr commit carries it
+  mkdir -p "$E/repo/script"; cp "$SRC/../cpzed-deliverables" "$E/repo/script/cpzed-deliverables"
+  ( cd "$E/repo" && git add script/cpzed-deliverables ) >/dev/null 2>&1
+}
+d1d_tree() { # runs the INSTALLED collector (via the symlink) with a fake gh; prints "<install_tracking> <Released (installed) step state>"
+  mkdir -p "$E/dhome" "$E/dbin"; ln -sf "$SRC/../cpzed-deliverables-tests/fake-gh" "$E/dbin/gh"
+  python3 -I - "$E/gh-data.json" "$COMMIT" <<'PYEOF'
+import json, sys
+json.dump({"prs": {"jclyons/zed#1": {"number": 1, "title": "CPZED-D1: x", "url": "https://github.com/jclyons/zed/pull/1", "state": "MERGED",
+  "isDraft": False, "mergedAt": None, "headRefName": "b1", "headRefOid": "h" * 40, "mergeCommit": {"oid": sys.argv[2]},
+  "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS", "contexts": {"nodes": []}}}}]}}},
+  "branches": {}, "lists": {"jclyons/zed": [{"number": 1, "title": "CPZED-D1: x", "headRefName": "b1", "state": "MERGED"}]}}, open(sys.argv[1], "w"))
+PYEOF
+  local e=(env -i HOME="$E/dhome" PATH="$E/dbin:/usr/bin:/bin" FAKE_GH_DATA="$E/gh-data.json" FAKE_GH_LOG="$E/gh-fake.log"
+    CPZED_ZED_GIT="$E/repo" CPZED_DELIVERABLES_DIR="$E/deliv" CPZED_LEDGER="$E/dledger.json")
+  echo '{"prs": []}' > "$E/dledger.json"
+  "${e[@]}" "$E/localbin/cpzed-deliverables" ws add deliv --title Deliv --state done >/dev/null 2>&1
+  "${e[@]}" "$E/localbin/cpzed-deliverables" task add d1 --ws deliv --title d1 --key CPZED-D1 --state done >/dev/null 2>&1
+  "${e[@]}" "$E/localbin/cpzed-deliverables" tree --json --all 2>/dev/null | python3 -I -c '
+import json, sys
+t = json.load(sys.stdin)
+def walk(n):
+    yield n
+    for c in n.get("children", []): yield from walk(c)
+steps = [s for w in t["workstreams"] for n in walk(w) for d in n.get("deliverables", []) for s in d.get("steps", [])]
+inst = [s["state"] for s in steps if s["label"].startswith("Released")]
+print(t["install_tracking"], ",".join(inst))'
+}
+sc_d1d_install() {
+  newenv d1di; install_prev; mkstock; stage_collector; mkpr 1
+  echo '[{"id":1}]' > "$E/threads.json"; start_app "$E/apps/CPZed.app"; sre_on
+  dep run; sre_off
+  ck d1d-rc "$RC" 0; [[ "$RC" == 0 ]] || echo "$OUT" | tail -5
+  ck d1d-link-resolves "$(readlink "$E/localbin/cpzed-deliverables")" "$E/home/bin/cpzed-deliverables"
+  ck d1d-collector-is-the-commits "$(cmp -s "$E/home/bin/cpzed-deliverables" <(git -C "$E/repo" show "$COMMIT:script/cpzed-deliverables") && echo same)" same
+  ck d1d-collector-executable "$([[ -x $E/home/bin/cpzed-deliverables ]] && echo y)" y
+  ck d1d-deployed-commit "$(python3 -I -c 'import json;print(json.load(open("'"$E"'/deliv/deployed.json"))["commit"])')" "$COMMIT"
+  ck d1d-deployed-version "$(python3 -I -c 'import json;print(json.load(open("'"$E"'/deliv/deployed.json"))["version"])')" "1.0.0-cpzed.2"
+  ck d1d-deployed-fields "$(python3 -I -c 'import json;d=json.load(open("'"$E"'/deliv/deployed.json"));print(sorted(d), bool(d["host"]), isinstance(d["at"], int))')" "['at', 'commit', 'host', 'version'] True True"
+  ck d1d-no-tmp-left "$(ls "$E/deliv" "$E/home/bin" "$E/localbin" | grep -c '\.new\.')" 0
+  ck d1d-tree-installed-done "$(d1d_tree)" "True done"
+  # idempotent: the same install again changes nothing
+  local m1 m2; m1=$(stat -f %m "$E/home/bin/cpzed-deliverables"); sleep 1.1
+  python3 -I "$D/deploy-util" install-collector "$E/repo" "$COMMIT" "$E/home/bin/cpzed-deliverables" "$E/localbin"; ck d1d-idempotent-rc "$?" 0
+  m2=$(stat -f %m "$E/home/bin/cpzed-deliverables"); ck d1d-idempotent-untouched "$m2" "$m1"
+}
+sc_d1d_failed() { # a rolled-back install writes nothing and leaves the previous files
+  newenv d1df; install_prev; local BASE; BASE=$(git -C "$E/repo" rev-parse HEAD); mkapp "$E/apps/CPZed.app" 1 "$BASE"; mkstock; stage_collector; mkpr 1
+  mkdir -p "$E/home/bin" "$E/localbin" "$E/deliv"; echo OLD > "$E/home/bin/cpzed-deliverables"; chmod +x "$E/home/bin/cpzed-deliverables"
+  ln -s "$E/home/bin/cpzed-deliverables" "$E/localbin/cpzed-deliverables"; echo '{"commit":"old","version":"0"}' > "$E/deliv/deployed.json"
+  beh '{"fail_agent_list":true}'; echo '[{"id":1}]' > "$E/threads.json"; start_app "$E/apps/CPZed.app"; sre_on
+  dep run; sre_off
+  ck d1d-failed-rc "$RC" 20
+  ck d1d-failed-collector-intact "$(cat "$E/home/bin/cpzed-deliverables")" OLD
+  ck d1d-failed-deployed-intact "$(cat "$E/deliv/deployed.json")" '{"commit":"old","version":"0"}'
+  ck d1d-failed-link-intact "$(readlink "$E/localbin/cpzed-deliverables")" "$E/home/bin/cpzed-deliverables"
+}
+sc_d1d_regular_file() { # never overwrite a non-symlink of that name: warn, keep going
+  newenv d1dr; install_prev; mkstock; stage_collector; mkpr 1
+  mkdir -p "$E/localbin"; echo MINE > "$E/localbin/cpzed-deliverables"
+  echo '[{"id":1}]' > "$E/threads.json"; start_app "$E/apps/CPZed.app"; sre_on
+  dep run; sre_off
+  ck d1d-regular-rc "$RC" 0
+  ck d1d-regular-left-alone "$(cat "$E/localbin/cpzed-deliverables")" MINE
+  ck d1d-regular-not-a-link "$([[ -L $E/localbin/cpzed-deliverables ]] && echo link || echo file)" file
+  ckm d1d-regular-warned "$(notes)" "left alone"
+  ck d1d-regular-deployed-written "$(python3 -I -c 'import json;print(json.load(open("'"$E"'/deliv/deployed.json"))["commit"])')" "$COMMIT"
+}
+
 # ----------------------------------------------------------- mutations ----
 MUTN=0
 mutant() { # file old new  -> makes a mutant copy dir in M
@@ -997,6 +1069,9 @@ run sc_x1_slow_exit
 run sc_x4_snapshot_failclosed
 run sc_signal_after_quit
 run sc_signal_s1_s2
+run sc_d1d_install
+run sc_d1d_failed
+run sc_d1d_regular_file
 # the watcher must detect the naive two-rename swap, otherwise sc_atomic_no_gap proves nothing
 if want atomic || want naive; then
   QUIET=1; LAST_FAIL=0; sc_naive_swap_has_gap >/dev/null 2>&1; lf=$LAST_FAIL; QUIET=0; LAST_FAIL=0
@@ -1011,6 +1086,9 @@ mut hold-guard deploy 'hold_active && { echo "deploy: hold file present: $(head 
 mut never-kill deploy '  QW_WHY="$(util procs-of --verbose "$bin" | head -3 | paste -sd'"'"';'"'"' -) port-owner-pid=${port:-none}"
   return 1' '  kill -9 $(util procs-of "$bin"); return 0' sc_refuse_quit
 mut refuse-quit-aborts deploy 'abort_deploy "CPZed quit blocked: still running after ${QUIT_WAIT}s: ${QW_WHY:-unknown} (a save dialog?). Not forced. Resolve it, then clear the hold." hold' 'true' sc_refuse_quit
+mut d1d-regular-guard deploy-util 'if os.path.lexists(link) and not os.path.islink(link):' 'if False:' sc_d1d_regular_file
+mut d1d-install-call deploy '  install_tracking "$target" "$APP" || true' ':' sc_d1d_install
+mut d1d-before-health deploy '  local hout; hout=$("$here/health"' '  install_tracking "$target" "$APP"; local hout; hout=$("$here/health"' sc_d1d_failed
 mut swap-atomic deploy 'util swap exchange "$STAGE_DIR/CPZed.app" "$APP" ||' '{ mv "$APP" "$STAGE_DIR/old.app" && sleep 0.3 && mv "$STAGE_DIR/CPZed.app" "$APP"; } ||' sc_happy
 mut gate-cargo deploy-util '"cargo", ' '' sc_gate_cargo
 mut gate-quiescent-stale gate 'elif (( now - q > Q_MAX )); then' 'elif false; then' sc_gate_stale
