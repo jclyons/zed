@@ -6,7 +6,9 @@ mod model;
 mod panel;
 mod rows;
 mod runner;
+mod scope;
 mod store;
 mod style;
 
-pub use panel::DeliverablesPanel;
+pub use panel::{DeliverablesPanel, show_thread};
+pub use scope::{session_ids, with_descendants};

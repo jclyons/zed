@@ -1073,6 +1073,56 @@ impl Sidebar {
         self.begin_section_edit(group, SectionEditKind::New { then_move }, "", window, cx);
     }
 
+    /// CPZed (D2b): "Show in Deliverables" opens the Deliverables panel on this thread's
+    /// view (its own collector session and every descendant's). Not an edit, so it is
+    /// offered even when the hierarchy is read-only.
+    fn append_show_in_deliverables(
+        menu: ContextMenu,
+        sidebar: &WeakEntity<Sidebar>,
+        key: &RowKey,
+    ) -> ContextMenu {
+        let sidebar = sidebar.clone();
+        let key = key.clone();
+        menu.separator()
+            .entry("Show in Deliverables", None, move |window, cx| {
+                sidebar
+                    .update(cx, |sidebar, cx| {
+                        sidebar.show_in_deliverables(&key, window, cx)
+                    })
+                    .ok();
+            })
+    }
+
+    fn show_in_deliverables(&mut self, key: &RowKey, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self
+            .visible_row_titles()
+            .into_iter()
+            .find(|(candidate, _)| candidate == key)
+            .map(|(_, title)| title.to_string())
+            .unwrap_or_default();
+        let parents = self.hierarchy.store.read(cx).hierarchy().parents.clone();
+        let restore = agent_ui::terminal_restore_store::TerminalRestoreStore::try_global(cx);
+        // A row's collector session is the target of its saved `claude attach <id>`;
+        // plain terminals and agent threads have none and are skipped.
+        let sessions = cpzed_deliverables::session_ids(&parents, key, |row| match row {
+            RowKey::Terminal(id) => restore
+                .as_ref()
+                .and_then(|store| store.read(cx).state(id).init_command)
+                .and_then(|command| {
+                    agent_ui::terminal_restore::attach_target(&command).map(str::to_owned)
+                }),
+            RowKey::Thread(_) => None,
+        });
+        let Some(workspace) = self
+            .multi_workspace
+            .upgrade()
+            .map(|multi| multi.read(cx).workspace().clone())
+        else {
+            return;
+        };
+        cpzed_deliverables::show_thread(&workspace, title, sessions, window, cx);
+    }
+
     /// Append the hierarchy block to a row's context menu.
     pub(crate) fn append_row_menu(
         menu: ContextMenu,
@@ -1083,10 +1133,11 @@ impl Sidebar {
         let items = sidebar
             .read_with(cx, |sidebar, cx| sidebar.row_menu_items(key, cx))
             .unwrap_or_default();
+        let menu = Self::append_show_in_deliverables(menu, sidebar, key);
         if items.is_empty() {
             return menu;
         }
-        let mut menu = menu.separator();
+        let mut menu = menu;
         for item in items {
             let key = key.clone();
             let sidebar = sidebar.clone();

@@ -33,6 +33,26 @@ impl ProviderSpec {
     }
 }
 
+impl ProviderSpec {
+    /// The collector scoped to `sessions` (union, deduped by the collector). Ids are
+    /// validated by `scope::session_ids`; any that is not is dropped here too, so no
+    /// caller can put anything but a plain token on the shell line.
+    pub fn thread(project: &str, sessions: &[String]) -> Self {
+        let sessions: String = sessions
+            .iter()
+            .filter(|id| crate::scope::is_valid_session_id(id))
+            .map(|id| format!(" --session {id}"))
+            .collect();
+        Self {
+            program: "zsh".into(),
+            args: vec![
+                "-lc".into(),
+                format!("cpzed-deliverables tree --project {project}{sessions} --json"),
+            ],
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunError {
     Spawn(String),
@@ -161,6 +181,8 @@ pub enum Trigger {
     Tick,
     /// The Refresh button.
     Manual,
+    /// A panel switched to a view whose data is not loaded yet.
+    Scope,
 }
 
 impl RefreshGate {
@@ -184,6 +206,7 @@ impl RefreshGate {
             Trigger::Shown => since.is_none_or(|since| since >= REFRESH_FLOOR),
             Trigger::Tick => since.is_none_or(|since| since >= AUTO_REFRESH),
             Trigger::Manual => since.is_none_or(|since| since >= REFRESH_FLOOR),
+            Trigger::Scope => true,
         };
         if allowed {
             self.running = true;
@@ -283,7 +306,12 @@ mod tests {
     fn nothing_starts_while_hidden() {
         let mut gate = RefreshGate::default();
         let now = Instant::now();
-        for trigger in [Trigger::Shown, Trigger::Tick, Trigger::Manual] {
+        for trigger in [
+            Trigger::Shown,
+            Trigger::Tick,
+            Trigger::Manual,
+            Trigger::Scope,
+        ] {
             assert!(!gate.try_start(trigger, now));
         }
         assert!(!gate.is_running());

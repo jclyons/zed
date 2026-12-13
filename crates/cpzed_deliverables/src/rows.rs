@@ -34,6 +34,9 @@ pub enum Row {
     },
     Deliverable {
         key: String,
+        /// Key of the node that holds this PR (`UNFILED_KEY` for an unfiled one).
+        parent_key: String,
+        owners: Vec<String>,
         depth: usize,
         number: String,
         title: String,
@@ -67,9 +70,11 @@ pub fn header_notes(tree: &Tree, last_refresh_failed: bool) -> HeaderNotes {
     }
 }
 
-fn deliverable_row(key: String, depth: usize, d: &Deliverable) -> Row {
+fn deliverable_row(key: String, parent_key: &str, depth: usize, d: &Deliverable) -> Row {
     Row::Deliverable {
         key,
+        parent_key: parent_key.to_string(),
+        owners: d.owners.clone(),
         depth,
         number: d.number_label().to_string(),
         title: d.title.clone(),
@@ -120,6 +125,7 @@ fn push_node(
     for deliverable in &node.deliverables {
         deliverable_row(
             format!("{key}/{}", deliverable.r#ref),
+            &key,
             depth + 1,
             deliverable,
         )
@@ -152,6 +158,7 @@ pub fn flatten(tree: &Tree, expanded: &HashSet<String>) -> Vec<Row> {
             for deliverable in &tree.unfiled {
                 out.push(deliverable_row(
                     format!("{UNFILED_KEY}/{}", deliverable.r#ref),
+                    UNFILED_KEY,
                     1,
                     deliverable,
                 ));
@@ -164,8 +171,19 @@ pub fn flatten(tree: &Tree, expanded: &HashSet<String>) -> Vec<Row> {
     out
 }
 
-/// Every expandable key (test helper for "expand all").
-#[cfg(test)]
+/// The keys to expand so that the node at `key` (`ws/task/item`) is visible and open.
+pub fn path_keys(key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    for part in key.split('/') {
+        at += part.len();
+        out.push(key[..at].to_string());
+        at += 1;
+    }
+    out
+}
+
+/// Every key (the thread view starts fully open).
 pub fn all_keys(tree: &Tree) -> HashSet<String> {
     fn walk(node: &Node, parent: &str, out: &mut HashSet<String>) {
         let key = if parent.is_empty() {
@@ -362,5 +380,26 @@ mod tests {
         let fresh = Tree::parse(r#"{"version":2,"install_tracking":true}"#).expect("parse");
         assert_eq!(header_notes(&fresh, false), HeaderNotes::default());
         assert!(header_notes(&fresh, true).stale);
+    }
+
+    #[test]
+    fn path_keys_lists_every_prefix_of_a_node_key() {
+        assert_eq!(path_keys("a"), ["a"]);
+        assert_eq!(path_keys("a/b/c"), ["a", "a/b", "a/b/c"]);
+    }
+
+    #[test]
+    fn deliverable_rows_carry_their_holder_and_owners() {
+        let tree = Tree::parse(
+            r#"{"version":2,"workstreams":[{"id":"w","children":[],"deliverables":[
+              {"ref":"o/r#5","owners":["s1","s2"]}]}]}"#,
+        )
+        .expect("parse");
+        let rows = flatten(&tree, &all_keys(&tree));
+        assert!(matches!(
+            rows.get(1),
+            Some(Row::Deliverable { parent_key, owners, .. })
+                if parent_key == "w" && owners == &["s1".to_string(), "s2".to_string()]
+        ));
     }
 }

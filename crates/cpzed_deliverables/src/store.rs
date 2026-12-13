@@ -20,7 +20,10 @@ use crate::runner::{
 pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 /// Produces the collector's output (the real one runs a subprocess; tests count calls).
-pub type Provider = Arc<dyn Fn() -> BoxFuture<'static, Result<String, RunError>> + Send + Sync>;
+/// The slice is the thread scope: empty means the whole tree (`--all`), otherwise
+/// exactly those collector sessions.
+pub type Provider =
+    Arc<dyn Fn(&[String]) -> BoxFuture<'static, Result<String, RunError>> + Send + Sync>;
 
 pub const PROJECT: &str = "cpzed";
 
@@ -35,6 +38,10 @@ pub struct DeliverablesStore {
     clock: Clock,
     gate: RefreshGate,
     pub data: Data,
+    /// The tree of the current thread scope (see `set_scope`).
+    pub thread_data: Data,
+    /// `Some(ids)` while a panel shows a thread view: the run fetches that scope.
+    scope: Option<Vec<String>>,
     /// The last refresh failed but an older tree is still shown.
     pub refresh_failed: Option<String>,
     /// Panels that are visible right now.
@@ -52,9 +59,12 @@ impl Global for GlobalStore {}
 
 impl DeliverablesStore {
     pub fn collector_provider() -> Provider {
-        let spec = ProviderSpec::collector(PROJECT);
-        Arc::new(move || {
-            let spec = spec.clone();
+        Arc::new(move |sessions: &[String]| {
+            let spec = if sessions.is_empty() {
+                ProviderSpec::collector(PROJECT)
+            } else {
+                ProviderSpec::thread(PROJECT, sessions)
+            };
             Box::pin(async move { run_provider(&spec, RUN_TIMEOUT, OUTPUT_CAP).await })
         })
     }
@@ -74,6 +84,8 @@ impl DeliverablesStore {
             clock,
             gate: RefreshGate::default(),
             data: Data::Loading,
+            thread_data: Data::Loading,
+            scope: None,
             refresh_failed: None,
             visible: HashSet::new(),
             rendered: false,
@@ -86,6 +98,36 @@ impl DeliverablesStore {
 
     pub fn is_running(&self) -> bool {
         self.gate.is_running()
+    }
+
+    pub fn scope(&self) -> Option<&[String]> {
+        self.scope.as_deref()
+    }
+
+    /// A panel switched view. `Some(ids)` is a thread view over those sessions (an
+    /// empty list needs no subprocess: it is an empty tree); `None` is the global
+    /// Workstreams view. A new scope fetches once, ahead of the floor, but only
+    /// while a panel is visible and still one run at a time app-wide.
+    pub fn set_scope(&mut self, scope: Option<Vec<String>>, cx: &mut Context<Self>) {
+        if self.scope == scope {
+            return;
+        }
+        self.scope = scope;
+        match &self.scope {
+            Some(ids) if ids.is_empty() => {
+                self.thread_data = Data::Ready(Tree::empty());
+            }
+            Some(_) => {
+                self.thread_data = Data::Loading;
+                self.start_run(Trigger::Scope, cx);
+            }
+            None => {
+                if matches!(self.data, Data::Loading) {
+                    self.start_run(Trigger::Scope, cx);
+                }
+            }
+        }
+        cx.notify();
     }
 
     /// A panel became visible or hidden. The store polls only while at least one
@@ -139,7 +181,8 @@ impl DeliverablesStore {
         self.rendered = false;
         // The subprocess and the (up to 1 MB) JSON parse both run on the
         // background executor; only the result comes back to the foreground.
-        let future = (self.provider)();
+        let scope = self.scope.clone().filter(|ids| !ids.is_empty());
+        let future = (self.provider)(scope.as_deref().unwrap_or(&[]));
         let parsed = cx.background_spawn(async move {
             match future.await {
                 Ok(text) => Tree::parse(&text).map_err(|error| error.to_string()),
@@ -150,15 +193,32 @@ impl DeliverablesStore {
             let result = parsed.await;
             this.update(cx, |this, cx| {
                 this.gate.finish();
-                match result {
-                    Ok(tree) => {
-                        this.data = Data::Ready(tree);
-                        this.refresh_failed = None;
+                // A result for a scope nobody shows any more is dropped.
+                if this.scope.clone().filter(|ids| !ids.is_empty()) == scope {
+                    let slot = if scope.is_some() {
+                        &mut this.thread_data
+                    } else {
+                        &mut this.data
+                    };
+                    match result {
+                        Ok(tree) => {
+                            *slot = Data::Ready(tree);
+                            this.refresh_failed = None;
+                        }
+                        Err(why) => match slot {
+                            Data::Ready(_) => this.refresh_failed = Some(why),
+                            _ => *slot = Data::Failed(why),
+                        },
                     }
-                    Err(why) => match this.data {
-                        Data::Ready(_) => this.refresh_failed = Some(why),
-                        _ => this.data = Data::Failed(why),
-                    },
+                }
+                // The scope changed while this ran: fetch what is shown now.
+                let shown_missing = match &this.scope {
+                    Some(ids) if !ids.is_empty() => matches!(this.thread_data, Data::Loading),
+                    Some(_) => false,
+                    None => matches!(this.data, Data::Loading),
+                };
+                if shown_missing {
+                    this.start_run(Trigger::Scope, cx);
                 }
                 cx.notify();
             })

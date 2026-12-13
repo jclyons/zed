@@ -4,13 +4,14 @@ use std::collections::HashSet;
 
 use gpui::{
     Action, App, AsyncWindowContext, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement, Pixels, Render, SharedString,
-    StatefulInteractiveElement as _, Styled, Subscription, WeakEntity, Window, actions, div, px,
+    InteractiveElement as _, IntoElement, ParentElement, Pixels, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled, Subscription, WeakEntity, Window,
+    actions, div, px,
 };
 use theme::ActiveTheme as _;
 use ui::{
-    ButtonCommon as _, Clickable as _, Color, Icon, IconButton, IconName, IconSize, Label,
-    LabelCommon as _, LabelSize, Tooltip, prelude::*,
+    Button, ButtonCommon as _, ButtonStyle, Clickable as _, Color, Icon, IconButton, IconName,
+    IconSize, Label, LabelCommon as _, LabelSize, Tooltip, prelude::*,
 };
 use workspace::Workspace;
 use workspace::dock::{DockPosition, Panel, PanelEvent};
@@ -30,12 +31,49 @@ actions!(
 
 const PANEL_KEY: &str = "DeliverablesPanel";
 
+/// Which tree the panel shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum View {
+    /// The whole project tree.
+    Workstreams,
+    /// The sessions of one thread and its sub-threads.
+    Thread,
+}
+
 pub struct DeliverablesPanel {
     focus_handle: FocusHandle,
     store: Entity<DeliverablesStore>,
     expanded: HashSet<String>,
+    view: View,
+    /// Title of the thread the Thread view is about (None until one was chosen).
+    thread_title: Option<String>,
+    /// Sessions of that thread, so the Thread button can come back to it.
+    thread_ids: Option<Vec<String>>,
+    /// The thread view starts fully open; these keys were closed by the user.
+    thread_collapsed: HashSet<String>,
+    /// Row key to highlight (set by the jump from the thread view).
+    selected: Option<String>,
+    scroll: ScrollHandle,
+    scroll_to_selected: bool,
     position: DockPosition,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Opens the Deliverables panel on a thread's view (the thread right-click menu).
+/// `sessions` are the thread's own collector session id and every descendant's
+/// (`session_ids`); `title` names the thread in the panel.
+pub fn show_thread(
+    workspace: &Entity<Workspace>,
+    title: String,
+    sessions: Vec<String>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    workspace.update(cx, |workspace, cx| {
+        if let Some(panel) = workspace.focus_panel::<DeliverablesPanel>(window, cx) {
+            panel.update(cx, |panel, cx| panel.show_thread(title, sessions, cx));
+        }
+    });
 }
 
 /// Dock ordering key. Docks assert (debug builds) that two panels in one dock
@@ -72,6 +110,13 @@ impl DeliverablesPanel {
             focus_handle: cx.focus_handle(),
             store,
             expanded: HashSet::new(),
+            view: View::Workstreams,
+            thread_title: None,
+            thread_ids: None,
+            thread_collapsed: HashSet::new(),
+            selected: None,
+            scroll: ScrollHandle::new(),
+            scroll_to_selected: false,
             position: DockPosition::Right,
             _subscriptions: subscriptions,
         }
@@ -85,23 +130,69 @@ impl DeliverablesPanel {
     }
 
     fn toggle(&mut self, key: &str, cx: &mut Context<Self>) {
-        if !self.expanded.remove(key) {
-            self.expanded.insert(key.to_string());
+        let set = match self.view {
+            View::Workstreams => &mut self.expanded,
+            View::Thread => &mut self.thread_collapsed,
+        };
+        if !set.remove(key) {
+            set.insert(key.to_string());
         }
         cx.notify();
     }
 
+    /// Show the thread view over `sessions` (the thread's own session id and every
+    /// descendant's). The collector runs once for them, never while hidden.
+    pub fn show_thread(&mut self, title: String, sessions: Vec<String>, cx: &mut Context<Self>) {
+        self.view = View::Thread;
+        self.thread_title = Some(title);
+        self.thread_ids = Some(sessions.clone());
+        self.thread_collapsed.clear();
+        self.selected = None;
+        self.store
+            .update(cx, |store, cx| store.set_scope(Some(sessions), cx));
+        cx.notify();
+    }
+
+    fn show_workstreams(&mut self, cx: &mut Context<Self>) {
+        self.view = View::Workstreams;
+        self.store.update(cx, |store, cx| store.set_scope(None, cx));
+        cx.notify();
+    }
+
+    /// From a thread-view row to the global view, with that row's node open and the row
+    /// selected.
+    fn jump_to(&mut self, row_key: &str, node_key: &str, cx: &mut Context<Self>) {
+        self.expanded.extend(rows::path_keys(node_key));
+        self.selected = Some(row_key.to_string());
+        self.scroll_to_selected = true;
+        self.show_workstreams(cx);
+    }
+
+    fn active_data<'a>(&self, store: &'a DeliverablesStore) -> &'a Data {
+        match self.view {
+            View::Workstreams => &store.data,
+            View::Thread => &store.thread_data,
+        }
+    }
+
     fn rows(&self, cx: &App) -> Vec<Row> {
-        match &self.store.read(cx).data {
+        match self.active_data(self.store.read(cx)) {
             Data::Loading => vec![],
             Data::Failed(why) => vec![Row::Error { text: why.clone() }],
-            Data::Ready(tree) => rows::flatten(tree, &self.expanded),
+            Data::Ready(tree) => match self.view {
+                View::Workstreams => rows::flatten(tree, &self.expanded),
+                View::Thread => {
+                    let mut open = rows::all_keys(tree);
+                    open.retain(|key| !self.thread_collapsed.contains(key));
+                    rows::flatten(tree, &open)
+                }
+            },
         }
     }
 
     fn notes(&self, cx: &App) -> rows::HeaderNotes {
         let store = self.store.read(cx);
-        match &store.data {
+        match self.active_data(store) {
             Data::Ready(tree) => rows::header_notes(tree, store.refresh_failed.is_some()),
             _ => rows::HeaderNotes::default(),
         }
@@ -233,7 +324,23 @@ fn bar(progress: &Progress, color: gpui::Hsla, cx: &App) -> gpui::Div {
 }
 
 impl DeliverablesPanel {
-    fn render_row(&self, index: usize, row: Row, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_row(
+        &self,
+        index: usize,
+        row: Row,
+        thread_view: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let jump_button =
+            |id: String, row_key: String, node_key: String, cx: &mut Context<Self>| {
+                IconButton::new(SharedString::from(id), IconName::ArrowUpRight)
+                    .icon_size(IconSize::XSmall)
+                    .tooltip(Tooltip::text("Show in Workstreams"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.jump_to(&row_key, &node_key, cx);
+                    }))
+            };
         let theme = cx.theme().clone();
         let colors = theme.colors();
         let status = theme.status();
@@ -255,8 +362,17 @@ impl DeliverablesPanel {
                 let (glyph, state_text) = node_glyph(state);
                 let color = style::node_state_color(state, status, colors);
                 let warn = style::mismatch_color(status, colors);
-                let (first_owner, more_owners) = rows::collapse_owners(&owners);
-                let has_chips = link.is_some() || first_owner.is_some() || partial;
+                // The thread view names every owner (which sub-thread owns the row).
+                let (first_owner, more_owners) = if thread_view {
+                    (None, 0)
+                } else {
+                    rows::collapse_owners(&owners)
+                };
+                let all_owners = if thread_view { owners } else { vec![] };
+                let selected = self.selected.as_deref() == Some(key.as_str());
+                let jump_key = key.clone();
+                let has_chips =
+                    link.is_some() || first_owner.is_some() || !all_owners.is_empty() || partial;
                 let has_second_line = has_chips || mismatch.is_some();
                 let indent = px(8. + depth as f32 * 14.);
                 v_flex()
@@ -270,6 +386,7 @@ impl DeliverablesPanel {
                     .pr_2()
                     .overflow_hidden()
                     .when(expandable, |this| this.cursor_pointer())
+                    .when(selected, |this| this.bg(colors.element_selected))
                     .hover(|style| style.bg(colors.element_hover))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle(&key, cx)))
                     .child(
@@ -326,7 +443,15 @@ impl DeliverablesPanel {
                                                 Label::new(progress_text(&progress))
                                                     .size(LabelSize::XSmall),
                                             ),
-                                    ),
+                                    )
+                                    .when(thread_view, |this| {
+                                        this.child(jump_button(
+                                            format!("jump-{index}"),
+                                            jump_key.clone(),
+                                            jump_key.clone(),
+                                            cx,
+                                        ))
+                                    }),
                             ),
                     )
                     .when(has_second_line, |this| {
@@ -353,6 +478,16 @@ impl DeliverablesPanel {
                                 .when(more_owners > 0, |this| {
                                     this.child(chip(format!("+{more_owners}"), cx))
                                 })
+                                .children(
+                                    all_owners
+                                        .into_iter()
+                                        .map(|owner| {
+                                            chip(owner, cx)
+                                                .max_w(px(OWNER_MAX_WIDTH))
+                                                .overflow_hidden()
+                                        })
+                                        .collect::<Vec<_>>(),
+                                )
                                 .when(partial, |this| this.child(chip("partial", cx)))
                                 .when_some(mismatch, |this, reason| {
                                     let tip = reason.clone();
@@ -382,6 +517,9 @@ impl DeliverablesPanel {
                     .into_any_element()
             }
             Row::Deliverable {
+                key,
+                parent_key,
+                owners,
                 depth,
                 number,
                 title,
@@ -393,19 +531,13 @@ impl DeliverablesPanel {
                 ..
             } => {
                 let color = style::step_state_color(state, status, colors);
-                h_flex()
-                    .id(SharedString::from(format!("pr-{index}")))
+                let selected = self.selected.as_deref() == Some(key.as_str());
+                let owner_chips: Vec<String> = if thread_view { owners } else { vec![] };
+                let jump_id = format!("jump-pr-{index}");
+                let line = h_flex()
                     .w_full()
-                    .flex_none()
+                    .min_w_0()
                     .gap_1p5()
-                    .py_0p5()
-                    .pl(px(8. + depth as f32 * 14. + 14.))
-                    .pr_2()
-                    .when(url.is_some(), |this| this.cursor_pointer())
-                    .hover(|style| style.bg(colors.element_hover))
-                    .when_some(url, |this, url| {
-                        this.on_click(move |_, _, cx| cx.open_url(&url))
-                    })
                     .child(
                         Icon::new(step_glyph(state))
                             .size(IconSize::XSmall)
@@ -423,6 +555,45 @@ impl DeliverablesPanel {
                             .color(Color::Custom(color)),
                     )
                     .child(Label::new(progress_text(&progress)).size(LabelSize::XSmall))
+                    .when(thread_view, |this| {
+                        this.child(jump_button(jump_id, key.clone(), parent_key.clone(), cx))
+                    });
+                v_flex()
+                    .id(SharedString::from(format!("pr-{index}")))
+                    .w_full()
+                    .min_w_0()
+                    .flex_none()
+                    .py_0p5()
+                    .pl(px(8. + depth as f32 * 14. + 14.))
+                    .pr_2()
+                    .overflow_hidden()
+                    .when(url.is_some(), |this| this.cursor_pointer())
+                    .when(selected, |this| this.bg(colors.element_selected))
+                    .hover(|style| style.bg(colors.element_hover))
+                    .when_some(url, |this, url| {
+                        this.on_click(move |_, _, cx| cx.open_url(&url))
+                    })
+                    .child(line)
+                    .when(!owner_chips.is_empty(), |this| {
+                        this.child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .gap_1()
+                                .pl(px(28.))
+                                .children(
+                                    owner_chips
+                                        .into_iter()
+                                        .map(|owner| {
+                                            chip(owner, cx)
+                                                .max_w(px(OWNER_MAX_WIDTH))
+                                                .overflow_hidden()
+                                        })
+                                        .collect::<Vec<_>>(),
+                                ),
+                        )
+                    })
                     .into_any_element()
             }
             Row::UnfiledHeader { count, expanded } => h_flex()
@@ -484,14 +655,32 @@ impl Render for DeliverablesPanel {
         let notes = self.notes(cx);
         let rows = self.rows(cx);
         let store = self.store.read(cx);
-        let loading = matches!(store.data, Data::Loading);
+        let loading = matches!(self.active_data(store), Data::Loading);
         let refresh_failed = store.refresh_failed.clone();
         let running = store.is_running();
+        let thread_view = self.view == View::Thread;
+        let thread_title = self.thread_title.clone();
+        let no_sessions = thread_view
+            && store.scope().is_some_and(|ids| ids.is_empty())
+            && matches!(rows.as_slice(), [Row::Empty]);
+
+        if self.scroll_to_selected {
+            let selected_ix = rows.iter().position(|row| match row {
+                Row::Node { key, .. } | Row::Deliverable { key, .. } => {
+                    self.selected.as_deref() == Some(key.as_str())
+                }
+                _ => false,
+            });
+            if let Some(ix) = selected_ix {
+                self.scroll.scroll_to_item(ix);
+                self.scroll_to_selected = false;
+            }
+        }
 
         let rendered: Vec<_> = rows
             .into_iter()
             .enumerate()
-            .map(|(index, row)| self.render_row(index, row, cx))
+            .map(|(index, row)| self.render_row(index, row, thread_view, cx))
             .collect();
 
         v_flex()
@@ -508,7 +697,33 @@ impl Render for DeliverablesPanel {
                     .py_1()
                     .border_b_1()
                     .border_color(colors.border)
-                    .child(Label::new("Deliverables").size(LabelSize::Small).flex_1())
+                    .child(
+                        Button::new("deliverables-view-workstreams", "Workstreams")
+                            .style(if thread_view {
+                                ButtonStyle::Subtle
+                            } else {
+                                ButtonStyle::Filled
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.show_workstreams(cx))),
+                    )
+                    .when_some(thread_title.clone(), |this, title| {
+                        this.child(
+                            Button::new("deliverables-view-thread", "Thread")
+                                .style(if thread_view {
+                                    ButtonStyle::Filled
+                                } else {
+                                    ButtonStyle::Subtle
+                                })
+                                .tooltip(Tooltip::text(title))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(ids) = this.thread_ids.clone() {
+                                        let title = this.thread_title.clone().unwrap_or_default();
+                                        this.show_thread(title, ids, cx);
+                                    }
+                                })),
+                        )
+                    })
+                    .child(div().flex_1())
                     .when(notes.install_not_tracked, |this| {
                         this.child(chip("install not tracked", cx))
                     })
@@ -547,11 +762,33 @@ impl Render for DeliverablesPanel {
                     ),
                 )
             })
+            .when(thread_view, |this| {
+                this.when_some(thread_title, |this, title| {
+                    this.child(
+                        div().px_2().py_0p5().child(
+                            Label::new(title)
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted)
+                                .truncate(),
+                        ),
+                    )
+                })
+            })
+            .when(no_sessions, |this| {
+                this.child(
+                    div().p_2().child(
+                        Label::new("No collector sessions under this thread.")
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    ),
+                )
+            })
             .child(
                 v_flex()
                     .id("deliverables-rows")
                     .flex_1()
                     .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
                     .children(rendered),
             )
     }
@@ -592,9 +829,23 @@ mod tests {
         cx: &mut TestAppContext,
         reply: impl Fn(usize) -> Result<String, RunError> + Send + Sync + 'static,
     ) -> (Entity<DeliverablesStore>, Arc<AtomicUsize>, FakeClock) {
+        let (store, calls, clock, _) = setup_logged(cx, reply);
+        (store, calls, clock)
+    }
+
+    type Log = Arc<std::sync::Mutex<Vec<Vec<String>>>>;
+
+    /// `setup` plus the session list of every provider call (empty = the whole tree).
+    fn setup_logged(
+        cx: &mut TestAppContext,
+        reply: impl Fn(usize) -> Result<String, RunError> + Send + Sync + 'static,
+    ) -> (Entity<DeliverablesStore>, Arc<AtomicUsize>, FakeClock, Log) {
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = calls.clone();
-        let provider: Provider = Arc::new(move || {
+        let log: Log = Default::default();
+        let seen = log.clone();
+        let provider: Provider = Arc::new(move |sessions: &[String]| {
+            seen.lock().unwrap().push(sessions.to_vec());
             let n = counter.fetch_add(1, Ordering::SeqCst);
             let reply = reply(n);
             Box::pin(async move { reply })
@@ -606,7 +857,7 @@ mod tests {
             theme_settings::init(theme::LoadThemes::JustBase, cx);
             DeliverablesStore::install(provider, clock.0.clone(), cx)
         });
-        (store, calls, clock)
+        (store, calls, clock, log)
     }
 
     fn fixture(_: usize) -> Result<String, RunError> {
@@ -833,5 +1084,131 @@ mod tests {
         let (rows, notes) = panel.read_with(cx, |panel, cx| (panel.rows(cx), panel.notes(cx)));
         assert!(notes.stale);
         assert!(matches!(rows.first(), Some(Row::Node { title, .. }) if title == "A"));
+    }
+
+    const THREAD_FIXTURE: &str = r#"{"version":2,"workstreams":[
+      {"id":"ws","title":"WS","level":"workstream","state":"building","owners":["sub-a","sub-b"],
+       "progress":{"done":0,"total":1},"deliverables":[],"children":[
+        {"id":"task","title":"Task","level":"task","state":"building","owners":["sub-a","sub-b"],
+         "progress":{"done":0,"total":1},"children":[],"deliverables":[
+          {"ref":"jclyons/zed#7","title":"Shared PR","owners":["sub-a","sub-b"],
+           "progress":{"done":1,"total":6}}]}]}]}"#;
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|id| id.to_string()).collect()
+    }
+
+    #[gpui::test]
+    async fn the_thread_view_asks_for_exactly_its_sessions_and_never_while_hidden(
+        cx: &mut TestAppContext,
+    ) {
+        let (store, calls, _clock, log) = setup_logged(cx, |_| Ok(THREAD_FIXTURE.to_string()));
+        let (panel, cx) =
+            cx.add_window_view(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
+        // Hidden: choosing a thread spawns nothing.
+        panel.update(cx, |panel, cx| {
+            panel.show_thread("root".into(), ids(&["s-root", "s-a", "s-b"]), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "spawned while hidden");
+
+        // Shown: one run, with exactly those sessions (not --all).
+        panel.update_in(cx, |panel, window, cx| panel.set_active(true, window, cx));
+        cx.run_until_parked();
+        assert_eq!(*log.lock().unwrap(), [ids(&["s-root", "s-a", "s-b"])]);
+        let rows = panel.read_with(cx, |panel, cx| panel.rows(cx));
+        assert!(
+            rows.iter()
+                .any(|row| matches!(row, Row::Node { title, .. } if title == "Task"))
+        );
+    }
+
+    #[gpui::test]
+    async fn a_row_shared_by_two_sub_threads_shows_once_with_both_owners(cx: &mut TestAppContext) {
+        let (store, _, _) = setup(cx, |_| Ok(THREAD_FIXTURE.to_string()));
+        let (panel, cx) =
+            cx.add_window_view(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
+        panel.update_in(cx, |panel, window, cx| panel.set_active(true, window, cx));
+        panel.update(cx, |panel, cx| {
+            panel.show_thread("root".into(), ids(&["sub-a", "sub-b"]), cx)
+        });
+        cx.run_until_parked();
+        let rows = panel.read_with(cx, |panel, cx| panel.rows(cx));
+        let shared: Vec<_> = rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Deliverable { number, owners, .. } => Some((number.clone(), owners.clone())),
+                _ => None,
+            })
+            .collect();
+        // The thread view opens fully: the PR is listed without any click, once.
+        assert_eq!(shared, [("7".to_string(), ids(&["sub-a", "sub-b"]))]);
+    }
+
+    #[gpui::test]
+    async fn a_thread_without_sessions_runs_nothing_and_says_so(cx: &mut TestAppContext) {
+        let (store, calls, _) = setup(cx, fixture);
+        let (panel, cx) =
+            cx.add_window_view(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
+        panel.update_in(cx, |panel, window, cx| panel.set_active(true, window, cx));
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the global tree");
+        panel.update(cx, |panel, cx| {
+            panel.show_thread("plain terminal".into(), vec![], cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "an empty scope spawned");
+        assert_eq!(
+            panel.read_with(cx, |panel, cx| panel.rows(cx)),
+            [Row::Empty]
+        );
+    }
+
+    #[gpui::test]
+    async fn the_jump_expands_and_selects_the_row_in_the_global_view(cx: &mut TestAppContext) {
+        let (store, calls, _) = setup(cx, fixture);
+        let (panel, cx) =
+            cx.add_window_view(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
+        panel.update_in(cx, |panel, window, cx| panel.set_active(true, window, cx));
+        cx.run_until_parked();
+        panel.update(cx, |panel, cx| {
+            panel.show_thread("t".into(), ids(&["x"]), cx)
+        });
+        cx.run_until_parked();
+        let runs = calls.load(Ordering::SeqCst);
+
+        // Jump from the PR row (its holder is `deliv/d2a`).
+        panel.update(cx, |panel, cx| {
+            panel.jump_to("deliv/d2a/jclyons/zed#40", "deliv/d2a", cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            runs,
+            "the global tree was already loaded"
+        );
+        let (view_is_global, selected, rows) = panel.read_with(cx, |panel, cx| {
+            (
+                panel.view == View::Workstreams,
+                panel.selected.clone(),
+                panel.rows(cx),
+            )
+        });
+        assert!(view_is_global);
+        assert_eq!(selected.as_deref(), Some("deliv/d2a/jclyons/zed#40"));
+        // Every ancestor and the holder are open, so the selected PR row exists.
+        assert!(rows.iter().any(|row| matches!(
+            row, Row::Deliverable { key, .. } if key == "deliv/d2a/jclyons/zed#40")));
+        assert!(rows.iter().any(|row| matches!(
+            row, Row::Node { key, expanded: true, .. } if key == "deliv/d2a")));
+
+        // Jumping from a node row selects that node and opens it.
+        panel.update(cx, |panel, cx| {
+            panel.jump_to("deliv/d2a/d2a-view", "deliv/d2a/d2a-view", cx)
+        });
+        let expanded = panel.read_with(cx, |panel, _| panel.expanded.clone());
+        for key in ["deliv", "deliv/d2a", "deliv/d2a/d2a-view"] {
+            assert!(expanded.contains(key), "{key} not open: {expanded:?}");
+        }
     }
 }
