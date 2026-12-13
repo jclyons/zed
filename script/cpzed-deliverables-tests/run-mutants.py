@@ -29,6 +29,8 @@ MUTANTS = [
      "if m:\n        return m.group(1), \"title\"", "if False:\n        return m.group(1), \"title\""),
     ("test_ticket_key_allows_lowercase_suffix", "regex forbids lowercase after the dash",
      "[A-Z0-9]*-[A-Za-z0-9-]+):", "[A-Z0-9]*-[A-Z0-9-]+):"),
+    ("test_load_refs_callable_without_session", "load_refs never writes the shared cache",
+     "    if fetched_any or force:\n        with locked(cache_lock)", "    if False:\n        with locked(cache_lock)"),
     ("test_ticket_null_when_no_key", "unmatched title yields a bogus key",
      "return None, None\n\n\ndef pr_item", "return \"UNKNOWN\", \"title\"\n\n\ndef pr_item"),
     ("test_5_output_validates_against_schema_v1", "required item field `error` dropped",
@@ -38,7 +40,7 @@ MUTANTS = [
 
 def run(case, binpath):
     env = dict(os.environ, CPZED_DELIVERABLES_BIN=binpath)
-    r = subprocess.run([sys.executable, "-m", "unittest", "test_deliverables.%s.%s" % ("Extras" if case.startswith("test_ticket") else "Acceptance", case)],
+    r = subprocess.run([sys.executable, "-m", "unittest", "test_deliverables.%s.%s" % ("Extras" if case.startswith(("test_ticket", "test_load_refs")) else "Acceptance", case)],
                        cwd=HERE, env=env, capture_output=True, text=True)
     return r.returncode == 0
 

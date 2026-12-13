@@ -259,11 +259,11 @@ class Extras(Base):
 
     def test_ticket_from_ledger_beats_title(self):
         it = self._ticket_item("CPZED-TITLE: x", ledger_ticket="CPZED-30")
-        self.assertEqual((it["ticket"], it["source"]), ("CPZED-30", "ledger"))
+        self.assertEqual((it["ticket"], it["ticket_source"]), ("CPZED-30", "ledger"))
 
     def test_ticket_from_title_key(self):
         it = self._ticket_item("CPZED-D1: deliverables collector (PR and branch)")
-        self.assertEqual((it["ticket"], it["source"]), ("CPZED-D1", "title"))
+        self.assertEqual((it["ticket"], it["ticket_source"]), ("CPZED-D1", "title"))
 
 
     def test_add_is_idempotent_and_rm(self):
@@ -276,12 +276,31 @@ class Extras(Base):
 
     def test_ticket_key_allows_lowercase_suffix(self):
         it = self._ticket_item("CPZED-W4b: thing")
-        self.assertEqual((it["ticket"], it["source"]), ("CPZED-W4b", "title"))
+        self.assertEqual((it["ticket"], it["ticket_source"]), ("CPZED-W4b", "title"))
+
+    def test_load_refs_callable_without_session(self):
+        import importlib.machinery, importlib.util
+        self.set_data({"prs": {"jclyons/zed#11": pr_node(11, "CPZED-X: y")}, "branches": {}})
+        old = dict(os.environ)
+        os.environ.update(self.env)
+        try:
+            loader = importlib.machinery.SourceFileLoader("cpzed_deliverables_mod", BIN)
+            mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+            loader.exec_module(mod)
+            refs, errors = mod.load_refs({"jclyons/zed": {11}}, {})
+            refs2, _ = mod.load_refs({"jclyons/zed": {11}}, {})
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
+        self.assertEqual(errors, {})
+        self.assertEqual(refs["pr:jclyons/zed#11"]["rec"]["title"], "CPZED-X: y")
+        self.assertEqual(len(self.gh_calls()), 1)  # second call served from the shared cache
+        self.assertIn("pr:jclyons/zed#11", refs2)
 
     def test_ticket_null_when_no_key(self):
         it = self._ticket_item("fix a thing: details")
         self.assertIsNone(it["ticket"])
-        self.assertNotIn("source", it)
+        self.assertNotIn("ticket_source", it)
 
     def test_empty_manifest_status(self):
         out = self.status("nobody")

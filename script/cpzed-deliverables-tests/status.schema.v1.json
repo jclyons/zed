@@ -39,7 +39,7 @@
         "error": {"type": ["string", "null"]},
         "detail": {"type": "string"},
         "ticket": {"type": ["string", "null"]},
-        "source": {"type": "string", "enum": ["manifest", "ledger", "title"]},
+        "ticket_source": {"type": "string", "enum": ["manifest", "ledger", "title"]},
         "ledger": {"type": "object"}
       }
     }
