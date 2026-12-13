@@ -10,7 +10,7 @@ use futures::{AsyncReadExt as _, FutureExt as _, select_biased};
 pub const RUN_TIMEOUT: Duration = Duration::from_secs(10);
 /// A remote run ends by itself below the panel's 10 s kill, so a hanging ssh is a
 /// clean `Slow` result rather than a killed run.
-pub const REMOTE_BUDGET: Duration = Duration::from_secs(8);
+pub const REMOTE_BUDGET: Duration = Duration::from_secs(9);
 pub const OUTPUT_CAP: usize = 1024 * 1024;
 pub const AUTO_REFRESH: Duration = Duration::from_secs(60);
 pub const REFRESH_FLOOR: Duration = Duration::from_secs(30);

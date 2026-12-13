@@ -33,22 +33,46 @@ pub(crate) fn init_task_chips<T: 'static>(
         cx.observe(&restore, |_, _, cx| sync_collector_host(cx))
             .detach();
     }
+    // CPZED-D4b: a thread opening or closing changes which saved states are live.
+    if let Some(metadata) =
+        agent_ui::terminal_thread_metadata_store::TerminalThreadMetadataStore::try_global(cx)
+    {
+        cx.observe(&metadata, |_, _, cx| sync_collector_host(cx))
+            .detach();
+    }
 }
 
 /// D4: points the whole-tree collector at the one ssh host every saved attach
-/// command uses (none when any attach is local, or the hosts differ).
+/// command of an OPEN terminal uses (none when any attach is local, or the hosts
+/// differ). Closed or orphaned saved restore states are ignored (CPZED-D4b), so a
+/// leftover local `claude attach` no longer turns the host off.
 pub(crate) fn sync_collector_host(cx: &App) {
     let Some(restore) = agent_ui::terminal_restore_store::TerminalRestoreStore::try_global(cx)
     else {
         return;
     };
-    let commands: Vec<String> = restore
+    // Open terminals are exactly the ones the metadata store still lists. Without the
+    // store (nothing is known to be open) leave the host as it is.
+    let Some(metadata) =
+        agent_ui::terminal_thread_metadata_store::TerminalThreadMetadataStore::try_global(cx)
+    else {
+        return;
+    };
+    let open: std::collections::HashSet<String> = metadata
+        .read(cx)
+        .entries()
+        .map(|terminal| terminal.terminal_id.to_string())
+        .collect();
+    let states: Vec<(String, String)> = restore
         .read(cx)
         .states()
-        .filter_map(|(_, state)| state.init_command.clone())
+        .filter_map(|(id, state)| Some((id.clone(), state.init_command.clone()?)))
         .collect();
-    cpzed_deliverables::set_collector_host(cpzed_deliverables::sole_host(
-        commands.iter().map(String::as_str),
+    cpzed_deliverables::set_collector_host(cpzed_deliverables::sole_open_host(
+        states
+            .iter()
+            .map(|(id, command)| (id.as_str(), command.as_str())),
+        |id| open.contains(id),
         |command| agent_ui::terminal_restore::attach_target(command).is_some(),
     ));
 }

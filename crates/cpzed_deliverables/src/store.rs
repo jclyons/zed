@@ -431,17 +431,16 @@ mod group_tests {
             "ssh studio.local 'zsh -lc \"claude attach bb22\"'",
             "bash",
         ];
-        set_collector_host(crate::remote::sole_host(commands, |c| {
-            c.starts_with("claude attach")
-        }));
-        let groups = collector_groups(PROJECT, &[], collector_host().as_deref());
-        set_collector_host(None);
+        // Pure: these tests never touch the process-global COLLECTOR_HOST (tests run on
+        // parallel threads), they pass the host to `collector_groups` explicitly.
+        let host = crate::remote::sole_host(commands, |c| c.starts_with("claude attach"));
+        let groups = collector_groups(PROJECT, &[], host.as_deref());
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].0.as_deref(), Some("studio.local"));
         assert_eq!(groups[0].1.program, "ssh");
         assert!(groups[0].1.args[5].contains("tree --project cpzed --all --json"));
         // Nothing saved over ssh: the local collector.
-        let groups = collector_groups(PROJECT, &[], collector_host().as_deref());
+        let groups = collector_groups(PROJECT, &[], None);
         assert_eq!(groups[0].0, None);
     }
 
@@ -450,10 +449,7 @@ mod group_tests {
         let local = |c: &str| c.starts_with("claude attach");
         let ssh_a = "ssh -t -p 2222 studio 'claude attach aa11'";
         let ssh_b = "ssh -t -p 2222 studio 'claude attach bb22'";
-        let sync = |commands: &[&str]| {
-            set_collector_host(crate::remote::sole_host(commands.iter().copied(), local));
-            collector_host()
-        };
+        let sync = |commands: &[&str]| crate::remote::sole_host(commands.iter().copied(), local);
         let both = sync(&[ssh_a, ssh_b]).expect("one host");
         assert_eq!(crate::remote::target_host(&both), "studio");
         assert_eq!(crate::remote::target_options(&both), ["-p", "2222"]);
@@ -466,9 +462,7 @@ mod group_tests {
         assert_eq!(sync(&["bash"]), None);
         assert_eq!(sync(&[]), None);
         // The target's options reach the whole-tree call.
-        set_collector_host(Some(both));
-        let groups = collector_groups(PROJECT, &[], collector_host().as_deref());
-        set_collector_host(None);
+        let groups = collector_groups(PROJECT, &[], Some(&both));
         assert_eq!(&groups[0].1.args[4..6], ["-p", "2222"]);
         assert_eq!(groups[0].1.args[6], "studio");
     }
