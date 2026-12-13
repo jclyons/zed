@@ -1,0 +1,837 @@
+//! CPZed: the Deliverables dock panel (Workstreams view).
+
+use std::collections::HashSet;
+
+use gpui::{
+    Action, App, AsyncWindowContext, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, ParentElement, Pixels, Render, SharedString,
+    StatefulInteractiveElement as _, Styled, Subscription, WeakEntity, Window, actions, div, px,
+};
+use theme::ActiveTheme as _;
+use ui::{
+    ButtonCommon as _, Clickable as _, Color, Icon, IconButton, IconName, IconSize, Label,
+    LabelCommon as _, LabelSize, Tooltip, prelude::*,
+};
+use workspace::Workspace;
+use workspace::dock::{DockPosition, Panel, PanelEvent};
+
+use crate::model::{NodeState, Progress, StepState};
+use crate::rows::{self, Row, UNFILED_KEY};
+use crate::store::{Data, DeliverablesStore};
+use crate::style;
+
+actions!(
+    cpzed_deliverables,
+    [
+        /// Toggles focus on the Deliverables panel.
+        ToggleFocus
+    ]
+);
+
+const PANEL_KEY: &str = "DeliverablesPanel";
+
+pub struct DeliverablesPanel {
+    focus_handle: FocusHandle,
+    store: Entity<DeliverablesStore>,
+    expanded: HashSet<String>,
+    position: DockPosition,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// Dock ordering key. Docks assert (debug builds) that two panels in one dock
+/// never share a value; 0-3, 5-7 and 200 are taken by Zed's own panels.
+pub const ACTIVATION_PRIORITY: u32 = 40;
+
+impl DeliverablesPanel {
+    pub async fn load(
+        workspace: WeakEntity<Workspace>,
+        mut cx: AsyncWindowContext,
+    ) -> anyhow::Result<Entity<Self>> {
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
+                workspace.toggle_panel_focus::<DeliverablesPanel>(window, cx);
+            });
+            let store = DeliverablesStore::global(cx);
+            cx.new(|cx| Self::new(store, window, cx))
+        })
+    }
+
+    fn new(store: Entity<DeliverablesStore>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let id = cx.entity_id();
+        let subscriptions = vec![
+            cx.observe(&store, |_, _, cx| cx.notify()),
+            // A closed panel must not keep the store polling.
+            cx.on_release({
+                let store = store.clone();
+                move |_, cx| {
+                    store.update(cx, |store, cx| store.set_panel_visible(id, false, cx));
+                }
+            }),
+        ];
+        Self {
+            focus_handle: cx.focus_handle(),
+            store,
+            expanded: HashSet::new(),
+            position: DockPosition::Right,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// The panel became visible or hidden (reported to the shared store).
+    fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        let id = cx.entity_id();
+        self.store
+            .update(cx, |store, cx| store.set_panel_visible(id, visible, cx));
+    }
+
+    fn toggle(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.expanded.remove(key) {
+            self.expanded.insert(key.to_string());
+        }
+        cx.notify();
+    }
+
+    fn rows(&self, cx: &App) -> Vec<Row> {
+        match &self.store.read(cx).data {
+            Data::Loading => vec![],
+            Data::Failed(why) => vec![Row::Error { text: why.clone() }],
+            Data::Ready(tree) => rows::flatten(tree, &self.expanded),
+        }
+    }
+
+    fn notes(&self, cx: &App) -> rows::HeaderNotes {
+        let store = self.store.read(cx);
+        match &store.data {
+            Data::Ready(tree) => rows::header_notes(tree, store.refresh_failed.is_some()),
+            _ => rows::HeaderNotes::default(),
+        }
+    }
+}
+
+impl Focusable for DeliverablesPanel {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EventEmitter<PanelEvent> for DeliverablesPanel {}
+
+impl Panel for DeliverablesPanel {
+    fn persistent_name() -> &'static str {
+        "Deliverables Panel"
+    }
+
+    fn panel_key() -> &'static str {
+        PANEL_KEY
+    }
+
+    fn position(&self, _window: &Window, _cx: &App) -> DockPosition {
+        self.position
+    }
+
+    fn position_is_valid(&self, position: DockPosition) -> bool {
+        matches!(position, DockPosition::Left | DockPosition::Right)
+    }
+
+    fn set_position(
+        &mut self,
+        position: DockPosition,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.position = position;
+        cx.notify();
+    }
+
+    fn default_size(&self, _window: &Window, _cx: &App) -> Pixels {
+        px(360.)
+    }
+
+    fn icon(&self, _window: &Window, _cx: &App) -> Option<IconName> {
+        Some(IconName::ListTodo)
+    }
+
+    fn icon_tooltip(&self, _window: &Window, _cx: &App) -> Option<&'static str> {
+        Some("Deliverables")
+    }
+
+    fn toggle_action(&self) -> Box<dyn Action> {
+        Box::new(ToggleFocus)
+    }
+
+    fn set_active(&mut self, active: bool, _window: &mut Window, cx: &mut Context<Self>) {
+        self.set_visible(active, cx);
+    }
+
+    fn activation_priority(&self) -> u32 {
+        ACTIVATION_PRIORITY
+    }
+}
+
+/// Fixed widths of the always-visible right side of a node row, and the title floor.
+const STATE_WIDTH: f32 = 52.;
+const COUNT_WIDTH: f32 = 30.;
+const TITLE_MIN_WIDTH: f32 = 40.;
+const LINK_MAX_WIDTH: f32 = 96.;
+const OWNER_MAX_WIDTH: f32 = 110.;
+
+fn progress_text(progress: &Progress) -> SharedString {
+    progress.label().into()
+}
+
+fn node_glyph(state: NodeState) -> (IconName, &'static str) {
+    match state {
+        NodeState::Done => (IconName::Check, "done"),
+        NodeState::Building => (IconName::PlayFilled, "building"),
+        NodeState::Review => (IconName::Eye, "review"),
+        NodeState::Parked => (IconName::Circle, "parked"),
+        NodeState::Queued => (IconName::Circle, "queued"),
+        NodeState::Other => (IconName::Circle, "unknown"),
+    }
+}
+
+fn step_glyph(state: StepState) -> IconName {
+    match state {
+        StepState::Done => IconName::Check,
+        StepState::Active => IconName::PlayFilled,
+        StepState::Blocked => IconName::Warning,
+        StepState::Todo | StepState::Unknown => IconName::Circle,
+    }
+}
+
+fn chip(text: impl Into<SharedString>, cx: &App) -> gpui::Div {
+    let colors = cx.theme().colors();
+    div()
+        .px_1()
+        .rounded_sm()
+        .border_1()
+        .border_color(colors.border)
+        .bg(style::chip_fill(colors))
+        .child(
+            Label::new(text.into())
+                .size(LabelSize::XSmall)
+                .color(Color::Custom(style::chip_text(colors))),
+        )
+}
+
+fn bar(progress: &Progress, color: gpui::Hsla, cx: &App) -> gpui::Div {
+    let colors = cx.theme().colors();
+    div()
+        .w(px(36.))
+        .h(px(6.))
+        .rounded_full()
+        .bg(colors.element_background)
+        .border_1()
+        .border_color(colors.border)
+        .child(
+            div()
+                .h_full()
+                .rounded_full()
+                .bg(color)
+                .w(gpui::relative(progress.fraction())),
+        )
+}
+
+impl DeliverablesPanel {
+    fn render_row(&self, index: usize, row: Row, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme().clone();
+        let colors = theme.colors();
+        let status = theme.status();
+        match row {
+            Row::Node {
+                key,
+                depth,
+                title,
+                state,
+                progress,
+                link,
+                owners,
+                mismatch,
+                partial,
+                expandable,
+                expanded,
+                ..
+            } => {
+                let (glyph, state_text) = node_glyph(state);
+                let color = style::node_state_color(state, status, colors);
+                let warn = style::mismatch_color(status, colors);
+                let (first_owner, more_owners) = rows::collapse_owners(&owners);
+                let has_chips = link.is_some() || first_owner.is_some() || partial;
+                let has_second_line = has_chips || mismatch.is_some();
+                let indent = px(8. + depth as f32 * 14.);
+                v_flex()
+                    .id(SharedString::from(format!("node-{index}")))
+                    .w_full()
+                    .min_w_0()
+                    .flex_none()
+                    .debug_selector(|| format!("row-{index}"))
+                    .py_0p5()
+                    .pl(indent)
+                    .pr_2()
+                    .overflow_hidden()
+                    .when(expandable, |this| this.cursor_pointer())
+                    .hover(|style| style.bg(colors.element_hover))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(&key, cx)))
+                    .child(
+                        // Line 1: [chevron][glyph] title ........ [state][bar][n/m].
+                        // The right side is fixed width and never shrinks; the title
+                        // keeps a minimum width and truncates with an ellipsis.
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_1p5()
+                            .child(
+                                Icon::new(if expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .size(IconSize::XSmall)
+                                .color(if expandable {
+                                    Color::Muted
+                                } else {
+                                    Color::Custom(gpui::transparent_black())
+                                }),
+                            )
+                            .child(
+                                Icon::new(glyph)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Custom(color)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(TITLE_MIN_WIDTH))
+                                    .debug_selector(|| format!("title-{index}"))
+                                    .overflow_hidden()
+                                    .child(Label::new(title).size(LabelSize::Small).truncate()),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_none()
+                                    .gap_1()
+                                    .child(
+                                        div().w(px(STATE_WIDTH)).child(
+                                            Label::new(state_text)
+                                                .size(LabelSize::XSmall)
+                                                .color(Color::Custom(color)),
+                                        ),
+                                    )
+                                    .child(bar(&progress, color, cx))
+                                    .child(
+                                        div()
+                                            .w(px(COUNT_WIDTH))
+                                            .debug_selector(|| format!("count-{index}"))
+                                            .child(
+                                                Label::new(progress_text(&progress))
+                                                    .size(LabelSize::XSmall),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .when(has_second_line, |this| {
+                        // Line 2: chips and the mismatch (glyph + text, full text in a tooltip).
+                        this.child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .gap_1()
+                                .pl(px(28.))
+                                .when_some(link, |this, link| {
+                                    this.child(
+                                        chip(link, cx).max_w(px(LINK_MAX_WIDTH)).overflow_hidden(),
+                                    )
+                                })
+                                .when_some(first_owner, |this, owner| {
+                                    this.child(
+                                        chip(owner, cx)
+                                            .max_w(px(OWNER_MAX_WIDTH))
+                                            .overflow_hidden(),
+                                    )
+                                })
+                                .when(more_owners > 0, |this| {
+                                    this.child(chip(format!("+{more_owners}"), cx))
+                                })
+                                .when(partial, |this| this.child(chip("partial", cx)))
+                                .when_some(mismatch, |this, reason| {
+                                    let tip = reason.clone();
+                                    this.child(
+                                        h_flex()
+                                            .id(SharedString::from(format!("mismatch-{index}")))
+                                            .min_w_0()
+                                            .flex_1()
+                                            .gap_0p5()
+                                            .overflow_hidden()
+                                            .tooltip(Tooltip::text(tip))
+                                            .child(
+                                                Icon::new(IconName::Warning)
+                                                    .size(IconSize::XSmall)
+                                                    .color(Color::Custom(warn)),
+                                            )
+                                            .child(
+                                                Label::new(reason)
+                                                    .size(LabelSize::XSmall)
+                                                    .truncate()
+                                                    .color(Color::Custom(warn)),
+                                            ),
+                                    )
+                                }),
+                        )
+                    })
+                    .into_any_element()
+            }
+            Row::Deliverable {
+                depth,
+                number,
+                title,
+                state,
+                step,
+                progress,
+                url,
+                error,
+                ..
+            } => {
+                let color = style::step_state_color(state, status, colors);
+                h_flex()
+                    .id(SharedString::from(format!("pr-{index}")))
+                    .w_full()
+                    .flex_none()
+                    .gap_1p5()
+                    .py_0p5()
+                    .pl(px(8. + depth as f32 * 14. + 14.))
+                    .pr_2()
+                    .when(url.is_some(), |this| this.cursor_pointer())
+                    .hover(|style| style.bg(colors.element_hover))
+                    .when_some(url, |this, url| {
+                        this.on_click(move |_, _, cx| cx.open_url(&url))
+                    })
+                    .child(
+                        Icon::new(step_glyph(state))
+                            .size(IconSize::XSmall)
+                            .color(Color::Custom(color)),
+                    )
+                    .child(
+                        Label::new(format!("#{number}"))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .child(Label::new(title).size(LabelSize::Small).truncate().flex_1())
+                    .child(
+                        Label::new(error.or(step).unwrap_or_else(|| state.text().to_string()))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Custom(color)),
+                    )
+                    .child(Label::new(progress_text(&progress)).size(LabelSize::XSmall))
+                    .into_any_element()
+            }
+            Row::UnfiledHeader { count, expanded } => h_flex()
+                .id("unfiled")
+                .w_full()
+                .flex_none()
+                .gap_1p5()
+                .py_0p5()
+                .px_2()
+                .cursor_pointer()
+                .hover(|style| style.bg(colors.element_hover))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle(UNFILED_KEY, cx)))
+                .child(
+                    Icon::new(if expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .size(IconSize::XSmall)
+                    .color(Color::Muted),
+                )
+                .child(Label::new(format!("Unfiled ({count})")).size(LabelSize::Small))
+                .into_any_element(),
+            Row::Error { text } => h_flex()
+                .id("error")
+                .w_full()
+                .flex_none()
+                .gap_1p5()
+                .p_2()
+                .child(
+                    Icon::new(IconName::Warning)
+                        .size(IconSize::Small)
+                        .color(Color::Custom(style::error_color(status, colors))),
+                )
+                .child(
+                    Label::new(text)
+                        .size(LabelSize::Small)
+                        .color(Color::Custom(style::error_color(status, colors))),
+                )
+                .into_any_element(),
+            Row::Empty => div()
+                .p_2()
+                .child(
+                    Label::new("No workstreams yet.")
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
+                .into_any_element(),
+        }
+    }
+}
+
+impl Render for DeliverablesPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let colors = theme.colors();
+        let status = theme.status();
+        self.store.update(cx, |store, _| store.mark_rendered());
+        let notes = self.notes(cx);
+        let rows = self.rows(cx);
+        let store = self.store.read(cx);
+        let loading = matches!(store.data, Data::Loading);
+        let refresh_failed = store.refresh_failed.clone();
+        let running = store.is_running();
+
+        let rendered: Vec<_> = rows
+            .into_iter()
+            .enumerate()
+            .map(|(index, row)| self.render_row(index, row, cx))
+            .collect();
+
+        v_flex()
+            .id("deliverables-panel")
+            .key_context("DeliverablesPanel")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .bg(colors.panel_background)
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_1p5()
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(colors.border)
+                    .child(Label::new("Deliverables").size(LabelSize::Small).flex_1())
+                    .when(notes.install_not_tracked, |this| {
+                        this.child(chip("install not tracked", cx))
+                    })
+                    .when(notes.stale, |this| {
+                        this.child(
+                            Label::new("stale")
+                                .size(LabelSize::XSmall)
+                                .color(Color::Custom(style::error_color(status, colors))),
+                        )
+                    })
+                    .child(
+                        IconButton::new("deliverables-refresh", IconName::RotateCw)
+                            .icon_size(IconSize::Small)
+                            .disabled(running)
+                            .tooltip(Tooltip::text("Refresh"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.store.update(cx, |store, cx| store.refresh(cx))
+                            })),
+                    ),
+            )
+            .when_some(refresh_failed, |this, why| {
+                this.child(
+                    div().px_2().py_0p5().child(
+                        Label::new(format!("refresh failed: {why}"))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Custom(style::error_color(status, colors))),
+                    ),
+                )
+            })
+            .when(loading, |this| {
+                this.child(
+                    div().p_2().child(
+                        Label::new("Loading...")
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    ),
+                )
+            })
+            .child(
+                v_flex()
+                    .id("deliverables-rows")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .children(rendered),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::RunError;
+    use crate::store::{Clock, Provider};
+    use gpui::TestAppContext;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    const FIXTURE: &str = include_str!("../tests/fixtures/tree_v2.json");
+
+    struct FakeClock(Clock, Arc<std::sync::Mutex<Instant>>);
+
+    impl FakeClock {
+        fn new() -> Self {
+            let now = Arc::new(std::sync::Mutex::new(Instant::now()));
+            let reader = now.clone();
+            Self(Arc::new(move || *reader.lock().unwrap()), now)
+        }
+
+        /// Moves both the fake monotonic clock and gpui's test timers.
+        fn advance(&self, cx: &TestAppContext, secs: u64) {
+            *self.1.lock().unwrap() += Duration::from_secs(secs);
+            cx.executor().advance_clock(Duration::from_secs(secs));
+            cx.run_until_parked();
+        }
+    }
+
+    /// Installs the global store with a counting fake provider (no subprocess, no
+    /// home directory, nothing real touched).
+    fn setup(
+        cx: &mut TestAppContext,
+        reply: impl Fn(usize) -> Result<String, RunError> + Send + Sync + 'static,
+    ) -> (Entity<DeliverablesStore>, Arc<AtomicUsize>, FakeClock) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let provider: Provider = Arc::new(move || {
+            let n = counter.fetch_add(1, Ordering::SeqCst);
+            let reply = reply(n);
+            Box::pin(async move { reply })
+        });
+        let clock = FakeClock::new();
+        let store = cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            DeliverablesStore::install(provider, clock.0.clone(), cx)
+        });
+        (store, calls, clock)
+    }
+
+    fn fixture(_: usize) -> Result<String, RunError> {
+        Ok(FIXTURE.to_string())
+    }
+
+    #[gpui::test]
+    async fn no_provider_runs_while_hidden_and_the_tree_renders_once_shown(
+        cx: &mut TestAppContext,
+    ) {
+        let (store, calls, clock) = setup(cx, fixture);
+        let (panel, cx) =
+            cx.add_window_view(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
+        clock.advance(cx, 600);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "hidden panel spawned the provider"
+        );
+        assert!(panel.read_with(cx, |panel, cx| panel.rows(cx).is_empty()));
+
+        panel.update_in(cx, |panel, window, cx| panel.set_active(true, window, cx));
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let rows = panel.read_with(cx, |panel, cx| panel.rows(cx));
+        assert!(
+            rows.iter()
+                .any(|row| matches!(row, Row::Node { title, .. } if title == "Deliverables pane"))
+        );
+        let notes = panel.read_with(cx, |panel, cx| panel.notes(cx));
+        assert!(notes.install_not_tracked && notes.stale);
+    }
+
+    #[gpui::test]
+    async fn a_drawn_panel_refreshes_every_sixty_seconds_until_hidden(cx: &mut TestAppContext) {
+        let (store, calls, clock) = setup(cx, fixture);
+        let (panel, cx) =
+            cx.add_window_view(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
+        panel.update_in(cx, |panel, window, cx| panel.set_active(true, window, cx));
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        clock.advance(cx, 61);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "drawn panel stopped refreshing"
+        );
+
+        panel.update_in(cx, |panel, window, cx| panel.set_active(false, window, cx));
+        clock.advance(cx, 600);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "ticked while hidden");
+    }
+
+    #[gpui::test]
+    async fn many_panels_share_one_store_one_run_and_one_ticker(cx: &mut TestAppContext) {
+        let (store, calls, clock) = setup(cx, fixture);
+        let (a, cx_a) =
+            cx.add_window_view(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
+        let b =
+            cx_a.new_window_entity(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
+        a.update_in(cx_a, |panel, window, cx| panel.set_active(true, window, cx));
+        b.update_in(cx_a, |panel, window, cx| panel.set_active(true, window, cx));
+        cx_a.run_until_parked();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "two panels ran the provider twice"
+        );
+        clock.advance(cx_a, 61);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "two panels double-polled");
+
+        // One hides, one stays visible: polling continues. Both hide: it stops.
+        a.update_in(cx_a, |panel, window, cx| {
+            panel.set_active(false, window, cx)
+        });
+        clock.advance(cx_a, 61);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        b.update_in(cx_a, |panel, window, cx| {
+            panel.set_active(false, window, cx)
+        });
+        clock.advance(cx_a, 600);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[gpui::test]
+    async fn an_active_panel_that_never_draws_cannot_keep_polling(cx: &mut TestAppContext) {
+        // A panel of a background workspace stays `set_active` but is never drawn.
+        let (store, calls, clock) = setup(cx, fixture);
+        let id = gpui::EntityId::from(1u64);
+        store.update(cx, |store, cx| store.set_panel_visible(id, true, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the first fetch is allowed"
+        );
+        clock.advance(cx, 600);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "undrawn panel kept polling"
+        );
+        store.update(cx, |store, cx| store.set_panel_visible(id, false, cx));
+    }
+
+    /// The right side (state, bar, n/m) stays on screen and the title keeps a
+    /// readable width at the default 360 px and at narrower widths, with a link
+    /// chip, three owners, a partial chip and a long mismatch.
+    #[gpui::test]
+    async fn node_rows_keep_their_right_side_and_a_title_at_narrow_widths(cx: &mut TestAppContext) {
+        let (store, _, _) = setup(cx, |_| {
+            Ok(include_str!("../tests/fixtures/tree_stress.json").to_string())
+        });
+        let (panel, cx) =
+            cx.add_window_view(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
+        panel.update_in(cx, |panel, window, cx| panel.set_active(true, window, cx));
+        cx.run_until_parked();
+        for width in [360., 300., 240.] {
+            cx.simulate_resize(gpui::size(px(width), px(400.)));
+            cx.run_until_parked();
+            let count = cx.debug_bounds("count-0").expect("count drawn");
+            let title = cx.debug_bounds("title-0").expect("title drawn");
+            assert!(
+                count.right() <= px(width),
+                "{width}px: done/total is off screen: {count:?}"
+            );
+            assert!(
+                title.size.width >= px(TITLE_MIN_WIDTH) - px(1.),
+                "{width}px: title squeezed to {:?}",
+                title.size.width
+            );
+            assert!(
+                title.right() <= count.left(),
+                "{width}px: title overlaps the right side"
+            );
+        }
+    }
+
+    /// More rows than fit: the list scrolls, and no row is squashed (every row
+    /// keeps the height it has when the tree is short).
+    #[gpui::test]
+    async fn rows_keep_their_full_height_when_the_tree_is_taller_than_the_panel(
+        cx: &mut TestAppContext,
+    ) {
+        let workstreams: Vec<String> = (0..60)
+            .map(|i| {
+                format!(
+                    r#"{{"id":"w{i}","title":"Workstream {i}","state":"building","owners":["a","b"],"link":{{"kind":"epic","ref":"CPZED-{i}"}},"progress":{{"done":1,"total":3}},"mismatch":{},"deliverables":[],"children":[]}}"#,
+                    i % 2 == 0
+                )
+            })
+            .collect();
+        let tree = format!(
+            r#"{{"version":2,"workstreams":[{}]}}"#,
+            workstreams.join(",")
+        );
+        let (store, _, _) = setup(cx, move |_| Ok(tree.clone()));
+        let (panel, cx) =
+            cx.add_window_view(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
+        panel.update_in(cx, |panel, window, cx| panel.set_active(true, window, cx));
+        cx.run_until_parked();
+        cx.simulate_resize(gpui::size(px(360.), px(240.)));
+        cx.run_until_parked();
+        const ROWS: [&str; 8] = [
+            "row-0", "row-1", "row-2", "row-3", "row-4", "row-5", "row-6", "row-7",
+        ];
+        let mut height = |i: usize| cx.debug_bounds(ROWS[i]).map(|b| b.size.height);
+        // Rows alternate between "with a mismatch line" and "chips only"; compare like with like.
+        let (even, odd) = (height(0).expect("row 0"), height(1).expect("row 1"));
+        assert!(
+            even >= px(30.) && odd >= px(30.),
+            "rows squashed: {even:?} {odd:?}"
+        );
+        for i in 0..8 {
+            let got = height(i);
+            let want = if i % 2 == 0 { even } else { odd };
+            if let Some(got) = got {
+                assert_eq!(got, want, "row {i} has a different height");
+            }
+        }
+    }
+
+    #[test]
+    fn activation_priority_is_unused_by_zeds_own_panels() {
+        // project 1, terminal 2, git 3, collab 5, outline 6, debug 7, agent 0,
+        // test dock 200: a duplicate panics debug builds when both share a dock.
+        for taken in [0, 1, 2, 3, 5, 6, 7, 200] {
+            assert_ne!(ACTIVATION_PRIORITY, taken);
+        }
+    }
+
+    #[gpui::test]
+    async fn garbage_and_old_version_output_is_an_error_row_not_a_panic(cx: &mut TestAppContext) {
+        for reply in ["not json at all", r#"{"version":1}"#, ""] {
+            let (store, _, _) = setup(cx, move |_| Ok(reply.to_string()));
+            let (panel, cx) =
+                cx.add_window_view(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
+            panel.update_in(cx, |panel, window, cx| panel.set_active(true, window, cx));
+            cx.run_until_parked();
+            let rows = panel.read_with(cx, |panel, cx| panel.rows(cx));
+            assert!(
+                matches!(rows.as_slice(), [Row::Error { text }] if !text.is_empty()),
+                "{reply:?}: {rows:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn a_failed_refresh_keeps_the_last_tree_and_says_stale(cx: &mut TestAppContext) {
+        let (store, _, clock) = setup(cx, |n| {
+            if n == 0 {
+                Ok(r#"{"version":2,"install_tracking":true,"workstreams":[{"id":"a","title":"A"}]}"#
+                    .to_string())
+            } else {
+                Err(RunError::TimedOut)
+            }
+        });
+        let (panel, cx) =
+            cx.add_window_view(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
+        panel.update_in(cx, |panel, window, cx| panel.set_active(true, window, cx));
+        cx.run_until_parked();
+        assert!(!panel.read_with(cx, |panel, cx| panel.notes(cx).stale));
+        clock.advance(cx, 61);
+        let (rows, notes) = panel.read_with(cx, |panel, cx| (panel.rows(cx), panel.notes(cx)));
+        assert!(notes.stale);
+        assert!(matches!(rows.first(), Some(Row::Node { title, .. }) if title == "A"));
+    }
+}

@@ -1,0 +1,53 @@
+{
+  "version": 2, "kind": "tree", "project": "cpzed", "as_of": "2026-12-13T02:00:44Z",
+  "stale": true, "install_tracking": false,
+  "scope": {"sessions": [], "all": true},
+  "workstreams": [
+    {
+      "id": "deliv", "level": "workstream", "title": "Deliverables pane", "state": "building",
+      "owners": ["cpzed-manager"], "link": {"kind": "epic", "ref": "CPZED-40"}, "keys": [],
+      "progress": {"done": 2, "total": 5}, "mismatch": false, "partial": false,
+      "deliverables": [],
+      "children": [
+        {
+          "id": "d2a", "level": "task", "title": "Panel", "state": "building",
+          "owners": ["cpzed-d2a"], "link": {"kind": "ticket", "ref": "CPZED-D2a"}, "keys": ["CPZED-D2a"],
+          "progress": {"done": 1, "total": 3}, "mismatch": true,
+          "mismatch_reason": "task done but PR open", "partial": false,
+          "deliverables": [
+            {"kind": "pr", "ref": "jclyons/zed#40", "title": "CPZED-D2a: Deliverables panel", "auto": true,
+             "url": "https://github.com/jclyons/zed/pull/40", "progress": {"done": 3, "total": 6},
+             "state": "active", "steps": [{"label": "Opened", "state": "done"}, {"label": "Reviewer", "state": "todo"}],
+             "shared_with": [], "error": null, "ticket": "CPZED-D2a", "owners": [], "node": "d2a", "source": "title"},
+            {"kind": "pr", "ref": "jclyons/zed#41", "title": "CPZED-D2a: follow-up", "auto": true,
+             "url": null, "progress": {"done": 6, "total": 6}, "state": "done", "steps": [],
+             "shared_with": [], "error": null, "ticket": null, "owners": [], "node": "d2a", "source": "explicit"}
+          ],
+          "children": [
+            {
+              "id": "d2a-view", "level": "item", "title": "Tree view", "state": "queued",
+              "owners": [], "link": null, "keys": [], "progress": {"done": 0, "total": 2},
+              "mismatch": false, "partial": false, "unknown_future_field": 7,
+              "deliverables": [], "children": []
+            }
+          ]
+        },
+        {
+          "id": "d2b", "level": "task", "title": "Thread view", "state": "queued",
+          "owners": [], "link": null, "keys": [], "progress": {"done": 1, "total": 2},
+          "mismatch": false, "partial": true, "deliverables": [], "children": []
+        }
+      ]
+    },
+    {
+      "id": "empty", "level": "workstream", "title": "Parked ideas", "state": "parked",
+      "owners": [], "link": null, "keys": [], "progress": {"done": 0, "total": 0},
+      "mismatch": false, "partial": false, "deliverables": [], "children": []
+    }
+  ],
+  "unfiled": [
+    {"kind": "pr", "ref": "jclyons/zed#99", "title": "stray change", "auto": true, "url": null,
+     "progress": {"done": 1, "total": 6}, "state": "active", "steps": [], "shared_with": [],
+     "error": null, "ticket": null, "owners": [], "node": null, "reason": "no ticket key"}
+  ]
+}
