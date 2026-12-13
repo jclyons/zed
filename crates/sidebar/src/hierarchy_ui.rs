@@ -1122,10 +1122,14 @@ impl Sidebar {
                 .as_ref()
                 .and_then(|store| store.read(cx).state(id).init_command)
                 .and_then(|command| {
-                    agent_ui::terminal_restore::attach_target(&command).map(str::to_owned)
+                    cpzed_deliverables::reference_of_command(
+                        &command,
+                        agent_ui::terminal_restore::attach_target(&command),
+                    )
                 }),
             RowKey::Terminal(_) | RowKey::Thread(_) => None,
         });
+        crate::badges_ui::sync_collector_host(cx);
         let Some(workspace) = self
             .multi_workspace
             .upgrade()

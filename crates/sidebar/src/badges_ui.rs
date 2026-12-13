@@ -25,10 +25,36 @@ pub(crate) fn init_task_chips<T: 'static>(
         }));
     });
     cx.observe(&chips, |_, _, cx| cx.notify()).detach();
+    // D4: from the first draw (and after every restart) the collector host follows the
+    // saved attach commands, so on the MBP the global view and the chips go over ssh
+    // without anyone opening a thread's Deliverables first.
+    sync_collector_host(cx);
+    if let Some(restore) = agent_ui::terminal_restore_store::TerminalRestoreStore::try_global(cx) {
+        cx.observe(&restore, |_, _, cx| sync_collector_host(cx))
+            .detach();
+    }
+}
+
+/// D4: points the whole-tree collector at the one ssh host every saved attach
+/// command uses (none when any attach is local, or the hosts differ).
+pub(crate) fn sync_collector_host(cx: &App) {
+    let Some(restore) = agent_ui::terminal_restore_store::TerminalRestoreStore::try_global(cx)
+    else {
+        return;
+    };
+    let commands: Vec<String> = restore
+        .read(cx)
+        .states()
+        .filter_map(|(_, state)| state.init_command.clone())
+        .collect();
+    cpzed_deliverables::set_collector_host(cpzed_deliverables::sole_host(
+        commands.iter().map(String::as_str),
+        |command| agent_ui::terminal_restore::attach_target(command).is_some(),
+    ));
 }
 
 /// D7: the task chip of a terminal row, from the row's saved `claude attach <id>`.
-/// Plain terminals, ssh attaches and a turned-off setting have none. The setting is
+/// Plain terminals and a turned-off setting have none. The setting is
 /// read by the store's own poll (not per row per render). Drawing a row also tells
 /// the store its id is on screen.
 pub(crate) fn task_chip(id: agent_ui::TerminalId, cx: &App) -> Option<cpzed_deliverables::RowChip> {
@@ -41,8 +67,11 @@ pub(crate) fn task_chip(id: agent_ui::TerminalId, cx: &App) -> Option<cpzed_deli
         .read(cx)
         .state(&id.to_key_string())
         .init_command?;
-    let attach = agent_ui::terminal_restore::attach_target(&command)?;
-    store.chip_for(attach)
+    let attach = cpzed_deliverables::reference_of_command(
+        &command,
+        agent_ui::terminal_restore::attach_target(&command),
+    )?;
+    store.chip_for(&attach)
 }
 
 /// Same cap as `cli::MAX_BADGES` (the CLI validates; this guards a hand-edited store).

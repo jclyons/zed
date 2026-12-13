@@ -40,7 +40,8 @@ pub fn is_valid_session_id(id: &str) -> bool {
 }
 
 /// The session ids of `root` and all its descendants, in walk order, deduplicated.
-/// `resolve` gives a row's `claude attach <id>` id; rows without one (plain
+/// `resolve` gives a row's session reference (`id`, or `ssh:host:id` for a thread
+/// wrapped in ssh, see `remote::qualify`); rows without one (plain
 /// terminals, agent threads, closed rows) are skipped, their children are not.
 pub fn session_ids(
     parents: &BTreeMap<RowKey, RowKey>,
@@ -49,7 +50,7 @@ pub fn session_ids(
 ) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for key in with_descendants(parents, root) {
-        if let Some(id) = resolve(&key).filter(|id| is_valid_session_id(id))
+        if let Some(id) = resolve(&key).filter(|id| crate::remote::is_valid_ref(id))
             && !out.contains(&id)
         {
             out.push(id);
