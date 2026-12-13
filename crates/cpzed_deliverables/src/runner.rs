@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 use futures::{AsyncReadExt as _, FutureExt as _, select_biased};
 
 pub const RUN_TIMEOUT: Duration = Duration::from_secs(10);
+/// A remote run ends by itself below the panel's 10 s kill, so a hanging ssh is a
+/// clean `Slow` result rather than a killed run.
+pub const REMOTE_BUDGET: Duration = Duration::from_secs(8);
 pub const OUTPUT_CAP: usize = 1024 * 1024;
 pub const AUTO_REFRESH: Duration = Duration::from_secs(60);
 pub const REFRESH_FLOOR: Duration = Duration::from_secs(30);
@@ -73,28 +76,50 @@ impl ProviderSpec {
                 .map(|id| format!(" --session {id}"))
                 .collect()
         };
-        let host = if crate::remote::is_valid_host(host) {
-            host
+        // The project goes into a remote shell string: a plain token only.
+        let project = if !project.is_empty()
+            && project
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            project
+        } else {
+            "invalid-project"
+        };
+        // `host` is a target key: the host plus the thread's connection options.
+        let (host, options) = if crate::remote::is_valid_host(host) {
+            (
+                crate::remote::target_host(host),
+                crate::remote::target_options(host),
+            )
         } else {
             // Never reaches ssh as an option or a shell word.
-            "invalid-host.invalid"
+            ("invalid-host.invalid", Vec::new())
         };
+        // BatchMode and ConnectTimeout come first: ssh keeps the first value it sees.
+        let mut args: Vec<String> = vec![
+            "-o".into(),
+            "BatchMode=yes".into(),
+            "-o".into(),
+            "ConnectTimeout=3".into(),
+        ];
+        args.extend(options);
+        args.push(host.into());
+        args.push(format!(
+            "zsh -lc 'cpzed-deliverables tree --project {project}{scope} --json'"
+        ));
         Self {
             program: ssh.into(),
-            args: vec![
-                "-o".into(),
-                "BatchMode=yes".into(),
-                "-o".into(),
-                "ConnectTimeout=3".into(),
-                host.into(),
-                format!("zsh -lc 'cpzed-deliverables tree --project {project}{scope} --json'"),
-            ],
+            args,
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunError {
+    /// ssh reached nothing in time: `host` is slow or the network is (no answer within
+    /// the run limit), as opposed to refusing or failing the connection.
+    Slow(String),
     /// ssh could not reach `host` (connect/auth failure, exit 255, or no answer in time).
     Unreachable(String),
     Spawn(String),
@@ -107,7 +132,17 @@ pub enum RunError {
 impl std::fmt::Display for RunError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unreachable(host) => write!(f, "Studio unreachable ({host})"),
+            Self::Slow(host) => write!(
+                f,
+                "Studio slow ({} did not answer in {}s)",
+                crate::remote::target_host(host),
+                REMOTE_BUDGET.as_secs()
+            ),
+            Self::Unreachable(host) => write!(
+                f,
+                "Studio unreachable ({})",
+                crate::remote::target_host(host)
+            ),
             Self::Spawn(why) => write!(f, "could not start the collector: {why}"),
             Self::TimedOut => write!(
                 f,
@@ -135,16 +170,17 @@ pub async fn run_provider(
 
 /// Runs the collector on `host` over ssh. A connection failure (ssh's exit 255), a
 /// missing ssh, or no answer in time is `Unreachable(host)`; any other failure is the
-/// collector's own and reported as such.
+/// collector's own and reported as such; no answer in time is `Slow(host)`.
 pub async fn run_remote(
     host: &str,
     spec: &ProviderSpec,
     timeout: Duration,
     cap: usize,
 ) -> Result<String, RunError> {
-    match run_coded(spec, timeout, cap).await {
+    match run_coded(spec, timeout.min(REMOTE_BUDGET), cap).await {
         Ok(text) => Ok(text),
-        Err((RunError::TimedOut | RunError::Spawn(_), _)) | Err((_, Some(255))) => {
+        Err((RunError::TimedOut, _)) => Err(RunError::Slow(host.to_string())),
+        Err((RunError::Spawn(_), _)) | Err((_, Some(255))) => {
             Err(RunError::Unreachable(host.to_string()))
         }
         Err((error, _)) => Err(error),
@@ -173,7 +209,7 @@ pub async fn run_groups(
         match result {
             Ok(text) => texts.push(text),
             Err(error) => {
-                let remote = matches!(error, RunError::Unreachable(_));
+                let remote = matches!(error, RunError::Unreachable(_) | RunError::Slow(_));
                 if failure.is_none() || remote {
                     failure = Some(error);
                 }
@@ -482,6 +518,38 @@ mod tests {
     }
 
     #[test]
+    fn the_threads_connection_options_reach_ssh_after_the_forced_ones() {
+        let target = "jclyons@studio\u{1f}-p\u{1f}2222\u{1f}-J\u{1f}jump.example\u{1f}-i\u{1f}~/.ssh/id_x\u{1f}-o\u{1f}User=bob";
+        let spec = ProviderSpec::remote_via("ssh", target, "cpzed", &["a1".to_string()]);
+        assert_eq!(
+            spec.args,
+            [
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=3",
+                "-p",
+                "2222",
+                "-J",
+                "jump.example",
+                "-i",
+                "~/.ssh/id_x",
+                "-o",
+                "User=bob",
+                "jclyons@studio",
+                "zsh -lc 'cpzed-deliverables tree --project cpzed --session a1 --json'"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unsafe_project_never_reaches_the_remote_shell() {
+        let spec = ProviderSpec::remote_via("ssh", "studio", "cpzed; rm -rf ~", &[]);
+        assert!(spec.args[5].contains("--project invalid-project --all"));
+        assert!(!spec.args[5].contains("rm"));
+    }
+
+    #[test]
     fn an_unsafe_host_or_id_never_reaches_ssh() {
         let ids = vec!["ok1".to_string(), "x'; rm -rf ~; '".to_string()];
         let spec = ProviderSpec::remote_via("ssh", "-oProxyCommand=evil", "cpzed", &ids);
@@ -506,7 +574,12 @@ mod tests {
     }
 
     #[test]
-    fn a_hanging_ssh_is_unreachable_within_the_limit() {
+    fn remote_runs_end_below_the_panels_kill() {
+        assert!(REMOTE_BUDGET < RUN_TIMEOUT);
+    }
+
+    #[test]
+    fn a_hanging_ssh_is_slow_within_the_limit() {
         let (dir, ssh, _) = fake_ssh("sleep 30");
         let spec = ProviderSpec::remote_via(&ssh, "studio", "cpzed", &[]);
         let started = Instant::now();
@@ -517,11 +590,16 @@ mod tests {
             1000,
         ));
         std::fs::remove_dir_all(dir).ok();
-        assert_eq!(out, Err(RunError::Unreachable("studio".into())));
+        assert_eq!(out, Err(RunError::Slow("studio".into())));
         assert!(started.elapsed() < RUN_TIMEOUT);
         assert_eq!(
             RunError::Unreachable("studio".into()).to_string(),
             "Studio unreachable (studio)"
+        );
+        assert!(
+            RunError::Slow("studio".into())
+                .to_string()
+                .starts_with("Studio slow (studio")
         );
     }
 

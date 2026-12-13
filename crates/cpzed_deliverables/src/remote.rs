@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 
 use crate::scope::is_valid_session_id;
 
-/// A session of a thread that is ssh-wrapped to `host`.
+/// A session of a thread that is ssh-wrapped to the target `host` (a key: the host name
+/// plus the thread's connection options, see [`parse_ssh_attach`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SshAttach {
     pub host: String,
@@ -78,10 +79,10 @@ fn flatten(tokens: &[String], depth: usize) -> Vec<String> {
 
 /// ssh flags that take a value (`-o BatchMode=yes`, `-p 22`, `-i key`, ...).
 const SSH_VALUE_FLAGS: &str = "BbcDEeFIiJLlmOopQRSWw";
+/// The separator inside a target key (`host` + `\u{1f}` + option args).
+const SEP: char = '\u{1f}';
 
-/// A host name that is safe to hand to `ssh` as one argument: `[user@]name`,
-/// letters, digits, `.`, `-`, `_`; never starting with `-`.
-pub fn is_valid_host(host: &str) -> bool {
+fn is_plain_host(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= 128
         && !host.starts_with('-')
@@ -93,10 +94,96 @@ pub fn is_valid_host(host: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '@'))
 }
 
-/// The ssh host and `claude attach <id>` id of an ssh-wrapped attach command, with
+/// `-o` keys that name where to connect and as whom. Anything else (above all
+/// `ProxyCommand`, `LocalCommand`, `PermitLocalCommand`) makes the thread unparseable.
+/// `BatchMode` and `ConnectTimeout` are accepted and dropped: the runner forces its own.
+const KEPT_O_KEYS: &[&str] = &[
+    "port",
+    "user",
+    "identityfile",
+    "identitiesonly",
+    "proxyjump",
+    "hostname",
+    "hostkeyalias",
+    "userknownhostsfile",
+];
+const DROPPED_O_KEYS: &[&str] = &["batchmode", "connecttimeout"];
+
+fn safe_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && !value.starts_with('-')
+        && value.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(
+                    c,
+                    '.' | '-' | '_' | '@' | ':' | '/' | '~' | '+' | '%' | ',' | '='
+                )
+        })
+}
+
+/// The connection arguments (`["-p", "2222"]`) for one kept ssh option, `Ok(None)`
+/// for one that is dropped on purpose, `Err(())` for one that must reject the command.
+fn option_args(flag: char, value: &str) -> Result<Option<[String; 2]>, ()> {
+    let pair = |flag: char| Some([format!("-{flag}"), value.to_string()]);
+    match flag {
+        'p' if !value.is_empty()
+            && value.len() <= 5
+            && value.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            Ok(pair('p'))
+        }
+        'i' | 'J' | 'l' if safe_value(value) => Ok(pair(flag)),
+        'o' => {
+            let (key, val) = value.split_once('=').ok_or(())?;
+            let key = key.to_ascii_lowercase();
+            if DROPPED_O_KEYS.contains(&key.as_str()) {
+                Ok(None)
+            } else if KEPT_O_KEYS.contains(&key.as_str()) && safe_value(val) {
+                Ok(pair('o'))
+            } else {
+                Err(())
+            }
+        }
+        'p' | 'i' | 'J' | 'l' => Err(()),
+        // Everything else (-L, -D, -c, -E, ...) does not change the endpoint.
+        _ => Ok(None),
+    }
+}
+
+/// A target key: a host `[user@]name` followed by the kept connection options
+/// (`-p`, `-i`, `-J`, `-l`, `-o`), `SEP`-joined. Safe to pass to `ssh` as arguments.
+pub fn is_valid_host(target: &str) -> bool {
+    let mut parts = target.split(SEP);
+    let Some(host) = parts.next() else {
+        return false;
+    };
+    let rest: Vec<&str> = parts.collect();
+    is_plain_host(host)
+        && rest.len().is_multiple_of(2)
+        && rest.chunks(2).all(|pair| {
+            let flag = pair[0].strip_prefix('-').and_then(|f| f.chars().next());
+            pair[0].len() == 2
+                && flag.is_some_and(|flag| matches!(option_args(flag, pair[1]), Ok(Some(_))))
+        })
+}
+
+/// The host name of a target key (what banners show).
+pub fn target_host(target: &str) -> &str {
+    target.split(SEP).next().unwrap_or(target)
+}
+
+/// The connection arguments of a target key, in order (`-p 2222 -J jump`).
+pub fn target_options(target: &str) -> Vec<String> {
+    target.split(SEP).skip(1).map(str::to_owned).collect()
+}
+
+/// The ssh target and `claude attach <id>` id of an ssh-wrapped attach command, with
 /// or without `-t`, with `-o`/`-p`/... options, and a quoted `zsh -lc "claude attach
-/// <id>"` remote command. Anything else (a local command, an unrelated ssh command,
-/// an unsafe host or id) is `None`.
+/// <id>"` remote command. `host` is the target key: the host plus the thread's
+/// `-p`/`-i`/`-J`/`-l`/safe `-o` options, so a non-default port, user or jump host
+/// reaches the same endpoint. Anything else (a local command, an unrelated ssh
+/// command, an unsafe host, option or id) is `None`.
 pub fn parse_ssh_attach(command: &str) -> Option<SshAttach> {
     let tokens = words(command);
     let mut iter = tokens.iter();
@@ -105,6 +192,7 @@ pub fn parse_ssh_attach(command: &str) -> Option<SshAttach> {
         return None;
     }
     let mut host = None;
+    let mut options: Vec<String> = Vec::new();
     let mut rest: Vec<String> = Vec::new();
     while let Some(word) = iter.next() {
         if host.is_some() {
@@ -119,8 +207,19 @@ pub fn parse_ssh_attach(command: &str) -> Option<SshAttach> {
             while let Some((index, flag)) = chars.next() {
                 if SSH_VALUE_FLAGS.contains(flag) {
                     // `-oFoo=bar` carries its value; `-o Foo=bar` takes the next word.
-                    if index + flag.len_utf8() >= flags.len() {
-                        iter.next();
+                    let attached = &flags[index + flag.len_utf8()..];
+                    let value = if attached.is_empty() {
+                        iter.next().cloned().unwrap_or_default()
+                    } else {
+                        attached.to_string()
+                    };
+                    match option_args(flag, &value) {
+                        Ok(Some([name, value])) => {
+                            options.push(name);
+                            options.push(value);
+                        }
+                        Ok(None) => {}
+                        Err(()) => return None,
                     }
                     break;
                 }
@@ -129,7 +228,7 @@ pub fn parse_ssh_attach(command: &str) -> Option<SshAttach> {
         }
         host = Some(word.clone());
     }
-    let host = host.filter(|host| is_valid_host(host))?;
+    let host = host.filter(|host| is_plain_host(host))?;
     let remote = flatten(&rest, 3);
     let id = remote.windows(3).enumerate().find_map(|(at, window)| {
         let program = window[0].rsplit('/').next().unwrap_or(&window[0]);
@@ -137,7 +236,15 @@ pub fn parse_ssh_attach(command: &str) -> Option<SshAttach> {
         (program == "claude" && window[1] == "attach" && at + 3 == remote.len())
             .then(|| window[2].clone())
     })?;
-    is_valid_session_id(&id).then_some(SshAttach { host, id })
+    if !is_valid_session_id(&id) {
+        return None;
+    }
+    let mut target = host;
+    for option in options {
+        target.push(SEP);
+        target.push_str(&option);
+    }
+    Some(SshAttach { host: target, id })
 }
 
 const PREFIX: &str = "ssh:";
@@ -309,16 +416,61 @@ mod tests {
             ssh(
                 r#"/usr/bin/ssh -o BatchMode=yes -oConnectTimeout=3 -p 2222 -i /k/id -t studio 'zsh -lc "claude attach a1-b2"'"#
             ),
-            some("studio", "a1-b2")
+            some("studio\u{1f}-p\u{1f}2222\u{1f}-i\u{1f}/k/id", "a1-b2")
         );
         assert_eq!(
             ssh(r#"ssh -tp 22 studio 'claude attach a1'"#),
-            some("studio", "a1")
+            some("studio\u{1f}-p\u{1f}22", "a1")
         );
         assert_eq!(
             ssh(r#"ssh -t studio zsh -lc 'claude attach a1'"#),
             some("studio", "a1")
         );
+    }
+
+    #[test]
+    fn connection_options_are_kept_in_the_target_and_unsafe_ones_reject_the_command() {
+        let a = parse_ssh_attach(
+            "ssh -t -p 2222 -J jump.example -l bob -i ~/.ssh/k -o StrictHostKeyChecking=no studio 'claude attach a1'",
+        );
+        assert_eq!(a, None, "StrictHostKeyChecking is not on the kept list");
+        let a = parse_ssh_attach(
+            "ssh -t -p 2222 -J jump.example -l bob -i ~/.ssh/k -o BatchMode=yes -o Port=22 studio 'claude attach a1'",
+        )
+        .expect("parses");
+        assert_eq!(a.id, "a1");
+        assert_eq!(target_host(&a.host), "studio");
+        assert_eq!(
+            target_options(&a.host),
+            [
+                "-p",
+                "2222",
+                "-J",
+                "jump.example",
+                "-l",
+                "bob",
+                "-i",
+                "~/.ssh/k",
+                "-o",
+                "Port=22"
+            ]
+        );
+        assert!(is_valid_host(&a.host));
+        // Different options mean a different endpoint, so a different group.
+        let b = parse_ssh_attach("ssh -t studio 'claude attach a1'").expect("parses");
+        assert_ne!(a.host, b.host);
+        assert_eq!(b.host, "studio");
+        for bad in [
+            "ssh -o ProxyCommand=evil studio 'claude attach a1'",
+            "ssh -oLocalCommand=x studio 'claude attach a1'",
+            "ssh -p abc studio 'claude attach a1'",
+            "ssh -J -oX=1 studio 'claude attach a1'",
+            "ssh -i 'a b' studio 'claude attach a1'",
+        ] {
+            assert_eq!(parse_ssh_attach(bad), None, "{bad}");
+        }
+        assert!(!is_valid_host("studio\u{1f}-o\u{1f}ProxyCommand=x"));
+        assert!(!is_valid_host("studio\u{1f}-p"));
     }
 
     #[test]

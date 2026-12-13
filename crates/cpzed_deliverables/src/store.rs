@@ -424,6 +424,56 @@ mod group_tests {
     }
 
     #[test]
+    fn only_ssh_wrapped_threads_make_the_first_global_run_go_over_ssh() {
+        // What the sidebar does at load: saved commands -> sole host -> collector host.
+        let commands = [
+            "ssh -t studio.local 'zsh -lc \"claude attach aa11\"'",
+            "ssh studio.local 'zsh -lc \"claude attach bb22\"'",
+            "bash",
+        ];
+        set_collector_host(crate::remote::sole_host(commands, |c| {
+            c.starts_with("claude attach")
+        }));
+        let groups = collector_groups(PROJECT, &[], collector_host().as_deref());
+        set_collector_host(None);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].0.as_deref(), Some("studio.local"));
+        assert_eq!(groups[0].1.program, "ssh");
+        assert!(groups[0].1.args[5].contains("tree --project cpzed --all --json"));
+        // Nothing saved over ssh: the local collector.
+        let groups = collector_groups(PROJECT, &[], collector_host().as_deref());
+        assert_eq!(groups[0].0, None);
+    }
+
+    #[test]
+    fn the_collector_host_follows_the_thread_set_and_clears_when_no_ssh_thread_remains() {
+        let local = |c: &str| c.starts_with("claude attach");
+        let ssh_a = "ssh -t -p 2222 studio 'claude attach aa11'";
+        let ssh_b = "ssh -t -p 2222 studio 'claude attach bb22'";
+        let sync = |commands: &[&str]| {
+            set_collector_host(crate::remote::sole_host(commands.iter().copied(), local));
+            collector_host()
+        };
+        let both = sync(&[ssh_a, ssh_b]).expect("one host");
+        assert_eq!(crate::remote::target_host(&both), "studio");
+        assert_eq!(crate::remote::target_options(&both), ["-p", "2222"]);
+        // A thread closes: still ssh, still the same host.
+        assert!(sync(&[ssh_a]).is_some());
+        // A local attach joins: no single host any more.
+        assert_eq!(sync(&[ssh_a, "claude attach cc33"]), None);
+        // Back to ssh, then every ssh thread goes away: cleared.
+        assert!(sync(&[ssh_a]).is_some());
+        assert_eq!(sync(&["bash"]), None);
+        assert_eq!(sync(&[]), None);
+        // The target's options reach the whole-tree call.
+        set_collector_host(Some(both));
+        let groups = collector_groups(PROJECT, &[], collector_host().as_deref());
+        set_collector_host(None);
+        assert_eq!(&groups[0].1.args[4..6], ["-p", "2222"]);
+        assert_eq!(groups[0].1.args[6], "studio");
+    }
+
+    #[test]
     fn a_mixed_set_is_one_call_per_host_with_every_session_flag() {
         let groups = collector_groups(
             "cpzed",
