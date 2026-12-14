@@ -5,6 +5,61 @@ use std::collections::HashSet;
 
 use crate::model::{Deliverable, Node, NodeState, Progress, StepState, Tree};
 
+/// Where a click on a row goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpenTarget {
+    /// A PR or ticket: opened in the browser.
+    Url(String),
+    /// A doc: opened in the workspace.
+    File(String),
+}
+
+/// The Jira site the ticket chips open on (the fork's own).
+pub const JIRA_BROWSE: &str = "https://lyons-software.atlassian.net/browse/";
+
+/// `https://.../browse/KEY` for a Jira-shaped ref (`ABC-12`), else none (a link to
+/// anything else is not clickable).
+pub fn ticket_url(reference: &str) -> Option<String> {
+    let (project, number) = reference.split_once('-')?;
+    let project_ok = project
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_uppercase())
+        && project
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+    let number_ok = !number.is_empty() && number.chars().all(|c| c.is_ascii_digit());
+    (project_ok && number_ok).then(|| format!("{JIRA_BROWSE}{reference}"))
+}
+
+/// Only http(s) links are ever handed to the system opener (a collector or a hand-edited file
+/// must not be able to open `file:`, `javascript:` or app-scheme URLs).
+pub fn is_web_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    (lower.starts_with("https://") || lower.starts_with("http://"))
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// A doc path the workspace may open: absolute, no leading `-` or control characters, and the
+/// file exists. Anything else is shown as not openable.
+pub fn is_openable_doc(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.starts_with('-')
+        && !path.chars().any(char::is_control)
+        && std::path::Path::new(path).is_file()
+}
+
+/// What a click on a deliverable row opens: a doc its file, a PR its URL.
+pub fn deliverable_target(d: &Deliverable) -> Option<OpenTarget> {
+    if d.is_doc() {
+        return (d.error.is_none() && d.openable).then(|| OpenTarget::File(d.r#ref.clone()));
+    }
+    d.url
+        .as_ref()
+        .filter(|url| is_web_url(url))
+        .map(|url| OpenTarget::Url(url.clone()))
+}
+
 /// Header notes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HeaderNotes {
@@ -26,6 +81,8 @@ pub enum Row {
         progress: Progress,
         /// Jira link text, e.g. `CPZED-40`, when a link exists.
         link: Option<String>,
+        /// Where the link chip goes (a Jira-shaped ref only).
+        link_url: Option<String>,
         owners: Vec<String>,
         mismatch: Option<String>,
         partial: bool,
@@ -43,8 +100,19 @@ pub enum Row {
         state: StepState,
         step: Option<String>,
         progress: Progress,
-        url: Option<String>,
+        /// What a click opens (PR URL or doc file).
+        target: Option<OpenTarget>,
         error: Option<String>,
+        /// The step list can be opened (the PR has steps).
+        expandable: bool,
+        expanded: bool,
+        doc: bool,
+    },
+    /// One step of an expanded deliverable.
+    Step {
+        depth: usize,
+        label: String,
+        state: StepState,
     },
     UnfiledHeader {
         count: usize,
@@ -70,20 +138,45 @@ pub fn header_notes(tree: &Tree, last_refresh_failed: bool) -> HeaderNotes {
     }
 }
 
-fn deliverable_row(key: String, parent_key: &str, depth: usize, d: &Deliverable) -> Row {
-    Row::Deliverable {
+fn deliverable_rows(
+    key: String,
+    parent_key: &str,
+    depth: usize,
+    d: &Deliverable,
+    steps_open: &HashSet<String>,
+    out: &mut Vec<Row>,
+) {
+    let expandable = !d.steps.is_empty();
+    let expanded = expandable && steps_open.contains(&key);
+    let step_rows: Vec<Row> = if expanded {
+        d.steps
+            .iter()
+            .map(|step| Row::Step {
+                depth: depth + 1,
+                label: step.label.clone(),
+                state: step.state,
+            })
+            .collect()
+    } else {
+        vec![]
+    };
+    out.push(Row::Deliverable {
         key,
         parent_key: parent_key.to_string(),
         owners: d.owners.clone(),
         depth,
         number: d.number_label().to_string(),
         title: d.title.clone(),
-        state: d.state,
+        state: d.display_state(),
         step: d.current_step().map(|step| step.label.clone()),
         progress: d.progress.clone(),
-        url: d.url.clone(),
+        target: deliverable_target(d),
         error: d.error.clone(),
-    }
+        expandable,
+        expanded,
+        doc: d.is_doc(),
+    });
+    out.extend(step_rows);
 }
 
 fn push_node(
@@ -91,6 +184,7 @@ fn push_node(
     parent: &str,
     depth: usize,
     expanded: &HashSet<String>,
+    steps_open: &HashSet<String>,
     out: &mut Vec<Row>,
 ) {
     let key = if parent.is_empty() {
@@ -108,6 +202,7 @@ fn push_node(
         state: node.state,
         progress: node.progress.clone(),
         link: node.link.as_ref().map(|link| link.r#ref.clone()),
+        link_url: node.link.as_ref().and_then(|link| ticket_url(&link.r#ref)),
         owners: node.owners.clone(),
         mismatch: node.mismatch.then(|| {
             node.mismatch_reason
@@ -123,30 +218,34 @@ fn push_node(
         return;
     }
     for deliverable in &node.deliverables {
-        deliverable_row(
+        deliverable_rows(
             format!("{key}/{}", deliverable.r#ref),
             &key,
             depth + 1,
             deliverable,
-        )
-        .push_to(out);
+            steps_open,
+            out,
+        );
     }
     for child in &node.children {
-        push_node(child, &key, depth + 1, expanded, out);
+        push_node(child, &key, depth + 1, expanded, steps_open, out);
     }
 }
 
-impl Row {
-    fn push_to(self, out: &mut Vec<Row>) {
-        out.push(self);
-    }
-}
-
-/// Rows of the Workstreams view.
+/// Rows of the Workstreams view (every step list closed).
 pub fn flatten(tree: &Tree, expanded: &HashSet<String>) -> Vec<Row> {
+    flatten_with_steps(tree, expanded, &HashSet::new())
+}
+
+/// Rows with the step lists of the deliverables in `steps_open` (their row keys) open.
+pub fn flatten_with_steps(
+    tree: &Tree,
+    expanded: &HashSet<String>,
+    steps_open: &HashSet<String>,
+) -> Vec<Row> {
     let mut out = Vec::new();
     for workstream in &tree.workstreams {
-        push_node(workstream, "", 0, expanded, &mut out);
+        push_node(workstream, "", 0, expanded, steps_open, &mut out);
     }
     if !tree.unfiled.is_empty() {
         let open = expanded.contains(UNFILED_KEY);
@@ -156,12 +255,14 @@ pub fn flatten(tree: &Tree, expanded: &HashSet<String>) -> Vec<Row> {
         });
         if open {
             for deliverable in &tree.unfiled {
-                out.push(deliverable_row(
+                deliverable_rows(
                     format!("{UNFILED_KEY}/{}", deliverable.r#ref),
                     UNFILED_KEY,
                     1,
                     deliverable,
-                ));
+                    steps_open,
+                    &mut out,
+                );
             }
         }
     }
@@ -202,6 +303,45 @@ pub fn all_keys(tree: &Tree) -> HashSet<String> {
     }
     out.insert(UNFILED_KEY.to_string());
     out
+}
+
+/// A doc file in its own directory under the system temp dir, removed on drop (tests never
+/// touch the home directory and leave nothing behind).
+#[cfg(test)]
+pub(crate) struct TempDoc {
+    dir: std::path::PathBuf,
+    path: String,
+}
+
+#[cfg(test)]
+impl TempDoc {
+    pub(crate) fn new(name: &str) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "cpzed-d5-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join(name);
+        std::fs::write(&path, "# doc\n").expect("temp file");
+        Self {
+            path: path.to_string_lossy().into_owned(),
+            dir,
+        }
+    }
+
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
+}
+
+#[cfg(test)]
+impl Drop for TempDoc {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.dir).ok();
+    }
 }
 
 #[cfg(test)]
@@ -401,5 +541,208 @@ mod tests {
             Some(Row::Deliverable { parent_key, owners, .. })
                 if parent_key == "w" && owners == &["s1".to_string(), "s2".to_string()]
         ));
+    }
+
+    fn doc(kind: &str, reference: &str, url: Option<&str>, error: Option<&str>) -> Deliverable {
+        let mut json = serde_json::json!({"kind": kind, "ref": reference, "title": "t"});
+        if let Some(url) = url {
+            json["url"] = url.into();
+        }
+        if let Some(error) = error {
+            json["error"] = error.into();
+        }
+        let mut d: Deliverable = serde_json::from_value(json).expect("deliverable");
+        d.check_doc(); // what `Tree::parse` does once per refresh
+        d
+    }
+
+    #[test]
+    fn click_targets_pr_url_doc_file_and_ticket() {
+        let pr = doc("pr", "o/r#1", Some("https://github.com/o/r/pull/1"), None);
+        assert_eq!(
+            deliverable_target(&pr),
+            Some(OpenTarget::Url("https://github.com/o/r/pull/1".into()))
+        );
+        assert_eq!(deliverable_target(&doc("pr", "o/r#2", None, None)), None);
+        assert_eq!(
+            deliverable_target(&doc("pr", "o/r#2", Some(""), None)),
+            None
+        );
+        for bad in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "zed://settings",
+            "ssh://host",
+            "ftp://x/y",
+            "https:// x",
+            "//evil.example/x",
+            "https://x/y\nz",
+            "https://x/\u{7}y",
+            " https://x/y",
+        ] {
+            assert_eq!(
+                deliverable_target(&doc("pr", "o/r#2", Some(bad), None)),
+                None,
+                "{bad}"
+            );
+        }
+        assert!(deliverable_target(&doc("pr", "o/r#2", Some("HTTP://x/y"), None)).is_some());
+        let temp = TempDoc::new("design.md");
+        let path = temp.path().to_string();
+        let file = doc("doc", &path, None, None);
+        assert_eq!(deliverable_target(&file), Some(OpenTarget::File(path)));
+        // The disk was looked at once (at parse): drawing never stats the file again.
+        drop(temp);
+        assert!(deliverable_target(&file).is_some());
+        // Not openable: missing file, relative path, leading "-", control characters, a directory.
+        let dir = std::env::temp_dir().to_string_lossy().into_owned();
+        for bad in [
+            "/definitely/not/here.md".to_string(),
+            "design.md".to_string(),
+            "-rf".to_string(),
+            "/tmp/a\nb.md".to_string(),
+            "./x.md".to_string(),
+            dir,
+        ] {
+            assert_eq!(
+                deliverable_target(&doc("doc", &bad, None, None)),
+                None,
+                "{bad:?}"
+            );
+        }
+        // A missing doc has nothing to open.
+        assert_eq!(
+            deliverable_target(&doc("doc", "/tmp/x.md", None, Some("file missing"))),
+            None
+        );
+        assert_eq!(
+            ticket_url("CPZED-68").as_deref(),
+            Some("https://lyons-software.atlassian.net/browse/CPZED-68")
+        );
+        for bad in [
+            "",
+            "CPZED",
+            "cpzed-68",
+            "CPZED-",
+            "CPZED-6x",
+            "-5",
+            "a b-1",
+            "CPZED-1/../x",
+        ] {
+            assert_eq!(ticket_url(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn rows_carry_the_click_targets() {
+        let temp = TempDoc::new("a.md");
+        let doc_path = temp.path().to_string();
+        let tree = Tree::parse(
+            &r#"{"version":2,"workstreams":[{"id":"w","level":"workstream","link":{"kind":"epic","ref":"CPZED-40"},
+              "children":[{"id":"t","level":"task","link":{"kind":"ticket","ref":"not a key"},
+                "deliverables":[
+                  {"kind":"pr","ref":"o/r#5","url":"https://x/5","steps":[{"label":"Opened","state":"done"}]},
+                  {"kind":"doc","ref":"DOCPATH","title":"a.md"}],"children":[]}],"deliverables":[]}]}"#
+                .replace("DOCPATH", &doc_path),
+        )
+        .expect("parse");
+        let rows = flatten(&tree, &all_keys(&tree));
+        assert!(matches!(&rows[0], Row::Node { link_url: Some(u), .. }
+            if u == "https://lyons-software.atlassian.net/browse/CPZED-40"));
+        assert!(matches!(
+            &rows[1],
+            Row::Node {
+                link: Some(_),
+                link_url: None,
+                ..
+            }
+        ));
+        assert!(
+            matches!(&rows[2], Row::Deliverable { doc: false, target: Some(OpenTarget::Url(u)), .. } if u == "https://x/5")
+        );
+        assert!(
+            matches!(&rows[3], Row::Deliverable { doc: true, target: Some(OpenTarget::File(p)), number, .. }
+            if *p == doc_path && number == "a.md")
+        );
+    }
+
+    #[test]
+    fn step_lists_open_and_close_per_deliverable() {
+        let tree = tree();
+        let all = all_keys(&tree);
+        let key = "deliv/d2a/jclyons/zed#40".to_string();
+        let kinds = |rows: &[Row]| {
+            rows.iter()
+                .filter(|row| matches!(row, Row::Step { .. }))
+                .count()
+        };
+        let closed = flatten_with_steps(&tree, &all, &HashSet::new());
+        assert_eq!(kinds(&closed), 0);
+        assert!(closed.iter().any(|row| matches!(row, Row::Deliverable { key: k, expandable: true, expanded: false, .. } if *k == key)));
+        let open = flatten_with_steps(&tree, &all, &HashSet::from([key.clone()]));
+        let labels: Vec<_> = open
+            .iter()
+            .filter_map(|row| match row {
+                Row::Step {
+                    label,
+                    state,
+                    depth,
+                } => Some((label.clone(), *state, *depth)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                ("Opened".to_string(), StepState::Done, 3),
+                ("Reviewer".to_string(), StepState::Todo, 3)
+            ]
+        );
+        assert!(open.iter().any(
+            |row| matches!(row, Row::Deliverable { key: k, expanded: true, .. } if *k == key)
+        ));
+        // A deliverable without steps has nothing to expand, even when asked.
+        let other = "deliv/d2a/jclyons/zed#41".to_string();
+        let rows = flatten_with_steps(&tree, &all, &HashSet::from([other.clone()]));
+        assert_eq!(kinds(&rows), 0);
+        assert!(rows.iter().any(|row| matches!(row, Row::Deliverable { key: k, expandable: false, expanded: false, .. } if *k == other)));
+    }
+
+    #[test]
+    fn an_unknown_install_step_is_not_in_progress() {
+        let merged: Deliverable = serde_json::from_str(
+            r#"{"ref":"o/r#1","state":"active","steps":[
+              {"label":"Opened","state":"done"},{"label":"Merged","state":"done"},
+              {"label":"Installed ?","state":"unknown"}]}"#,
+        )
+        .expect("parse");
+        assert_eq!(merged.display_state(), StepState::Unknown);
+        assert_eq!(
+            merged.current_step().map(|s| s.label.as_str()),
+            Some("Merged")
+        );
+        // A real in-progress step still wins, and a blocked/todo PR is unchanged.
+        let ci: Deliverable = serde_json::from_str(
+            r#"{"ref":"o/r#2","state":"active","steps":[
+              {"label":"Opened","state":"done"},{"label":"CI 1/3","state":"active"},
+              {"label":"Installed ?","state":"unknown"}]}"#,
+        )
+        .expect("parse");
+        assert_eq!(ci.display_state(), StepState::Active);
+        assert_eq!(ci.current_step().map(|s| s.label.as_str()), Some("CI 1/3"));
+        let todo: Deliverable = serde_json::from_str(
+            r#"{"ref":"o/r#3","state":"active","steps":[
+              {"label":"Reviewer","state":"todo"},{"label":"Installed ?","state":"unknown"}]}"#,
+        )
+        .expect("parse");
+        assert_eq!(todo.display_state(), StepState::Active);
+        // Rendered through the rows too.
+        let tree = Tree::parse(
+            r#"{"version":2,"workstreams":[],"unfiled":[{"ref":"o/r#1","state":"active","steps":[
+              {"label":"Merged","state":"done"},{"label":"Installed ?","state":"unknown"}]}]}"#,
+        )
+        .expect("parse");
+        let rows = flatten(&tree, &all_keys(&tree));
+        assert!(rows.iter().any(|row| matches!(row, Row::Deliverable { state: StepState::Unknown, step: Some(s), .. } if s == "Merged")));
     }
 }

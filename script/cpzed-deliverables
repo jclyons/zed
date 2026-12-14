@@ -33,7 +33,7 @@ Files (all under $CPZED_DELIVERABLES_DIR, default ~/.claude/deliverables):
   <session>.json   manifest of refs (only writer: this CLI; flock + atomic replace)
   .cache.json      ref-keyed cache (shared by every session) + per-repo `gh pr list` discovery ("lists")
   workstreams/<project>.json   workstreams > tasks > items (flock + atomic replace; PRs are always derived)
-  deployed.json    optional {"commit": sha, "version": str}: the deployed build (for "Released")
+  deployed.json    optional {"commit": sha, "version": str}: the deployed build (for "Installed")
 
 Environment (all optional; tests point them at a temp prefix):
   CPZED_SESSION, CPZED_DEFAULT_REPO (jclyons/zed), CPZED_LEDGER (merge-ledger.json),
@@ -455,7 +455,7 @@ def pr_steps(rec, ledger_hit):
         {"label": "Reviewer", "state": "done" if rev or merged else "todo"},
         {"label": "Tester", "state": "done" if tst or merged else "todo"},
         {"label": "Merged", "state": "done" if merged else "todo"},
-        {"label": ("Released in %s" % rel.get("version") if rel and rel.get("version") else "Released"),
+        {"label": ("Installed in %s" % rel.get("version") if rel and rel.get("version") else "Installed"),
          "state": "done" if rel else "todo"},
     ]
     if deployed() is None:  # install not tracked (no deployed.json): the last step is unknown, not todo
@@ -725,15 +725,22 @@ def v1_to_v2(raw, path):
     return out
 
 
-def check_doc(doc, path):
-    """Strict structural check: a malformed file is an error, never silently repaired or dropped."""
+def check_doc(doc, path, dup_keys=True, writing=False):
+    """Strict structural check: a malformed file is an error, never silently repaired or dropped.
+    dup_keys=False skips only the duplicate-key rule (repair verbs may load and write such a file).
+    writing=True is the pre-write check of a document a verb just built: it refuses to write what the
+    loader would reject."""
     def need(cond, why):
         if not cond:
+            if writing:
+                raise SystemExit("refusing: this change would leave a workstreams file the loader rejects (%s); "
+                                 "nothing was written" % why)
             corrupt(path, why)
     need(isinstance(doc.get("repos", []), list) and all(isinstance(r, str) for r in doc.get("repos", [])),
          "repos is not a list of strings")
     need(isinstance(doc.get("workstreams"), list), "workstreams is not a list")
     seen = set()
+    names_seen = {}
 
     def node(n, level, where):
         need(isinstance(n, dict), "%s is not an object" % where)
@@ -753,6 +760,15 @@ def check_doc(doc, path):
         dl = n.get("deliverables", [])
         need(isinstance(dl, list) and all(isinstance(d, dict) and isinstance(d.get("ref"), str) and d.get("kind") in ("pr", "doc")
                                           for d in dl), "%s: bad deliverables" % where)
+        for d in dl:
+            if d["kind"] == "pr":
+                need(re.fullmatch(r"[\w.-]+/[\w.-]+#\d+", d["ref"]) is not None,
+                     "%s: bad PR ref %r (want owner/repo#N)" % (where, d["ref"]))
+        # a node's own key and its own link ref may match: they count once. Only repeats ACROSS nodes are duplicates.
+        names = {norm_key(x) for x in n.get("keys", [])} | ({norm_key(ln["ref"])} if ln else set())
+        for x in sorted(names) if dup_keys else ():
+            need(x not in names_seen, "duplicate key %r (on %s and %s)" % (x, names_seen.get(x), i))
+            names_seen[x] = i
         need(isinstance(n.get("doc", ""), str), "%s: doc is not a string" % where)
         need(n.get("doc_decision") in (None, "pending", "answered"), "%s: bad doc_decision" % where)
         need(all(d.get("decision") in (None, "pending", "answered") for d in dl), "%s: bad decision" % where)
@@ -797,7 +813,7 @@ def fill_defaults(doc, project):
     return doc
 
 
-def load_ws(project):
+def load_ws(project, repair=False):
     """The workstreams doc in v2 shape. A missing file is an empty doc; a file that exists but cannot be read,
     parsed or understood is an ERROR (never treated as empty), so no verb can overwrite it."""
     path = ws_path(project)
@@ -815,20 +831,23 @@ def load_ws(project):
         corrupt(path, "unsupported version %r" % (v,))
     if v == 1:
         raw = v1_to_v2(raw, path)
-    check_doc(raw, path)
+    check_doc(raw, path, dup_keys=not repair)
     return fill_defaults(raw, project)
 
 
-def ws_mutate(args, fn):
+def ws_mutate(args, fn, repair=False):
     """Read-modify-write the workstreams file under flock; fn(doc) edits doc and returns a message.
     A SystemExit (bad input or a corrupt file) aborts before anything is written."""
     project = project_name(args)
     os.makedirs(os.path.dirname(ws_path(project)), exist_ok=True)
     with locked(ws_lock(project)):
-        doc = load_ws(project)
+        doc = load_ws(project, repair)
         if os.environ.get("CPZED_DELIVERABLES_TEST_HOLD_MS"):
             time.sleep(int(os.environ["CPZED_DELIVERABLES_TEST_HOLD_MS"]) / 1000.0)
         msg = fn(doc)
+        # No verb may write a file the loader rejects. Repair verbs (key/link --rm, node rm, ws rm) may
+        # leave other duplicate keys behind: they only ever make the file better.
+        check_doc(doc, ws_path(project), dup_keys=not repair, writing=True)
         write_atomic(ws_path(project), doc)
     print(msg)
 
@@ -961,8 +980,8 @@ def apply_fields(doc, n, level, args):
         link = need_link(level, kind, ref)
     refs = [norm_deliverable(r) for r in (args.deliverable or [])]
     names_free(doc, keys + ([link["ref"]] if link else []), mine=n)
-    if len({norm_key(x) for x in keys + ([link["ref"]] if link else [])}) != len(keys) + (1 if link else 0):
-        raise SystemExit("a key or link is repeated")
+    if len({norm_key(x) for x in keys}) != len(keys):
+        raise SystemExit("a key is repeated")
     for k, r in refs:
         h = deliverable_holder(doc, r, k)
         if h is not None and h is not n:
@@ -1012,11 +1031,13 @@ def count_nodes(n):
 
 def cmd_ws_rm(args):
     def fn(doc):
-        _, _, w = find_node(doc, args.id)
+        lv, _, w = find_node(doc, args.id)
         if w is None:
             return "removed 0"
+        if lv != "workstream":
+            raise SystemExit("%s is a %s, not a workstream; use `node rm %s`" % (w["id"], lv, w["id"]))
         return rm_node(doc, w, args.force)
-    ws_mutate(args, fn)
+    ws_mutate(args, fn, repair=True)
 
 
 def rm_node(doc, n, force):
@@ -1032,7 +1053,7 @@ def cmd_node_rm(args):
     def fn(doc):
         _, _, n = find_node(doc, args.id)
         return rm_node(doc, n, args.force) if n is not None else "removed 0"
-    ws_mutate(args, fn)
+    ws_mutate(args, fn, repair=True)
 
 
 def cmd_ws_list(args):
@@ -1166,7 +1187,7 @@ def cmd_link(args):
         names_free(doc, [ln["ref"]], mine=n)
         n["link"] = ln
         return "linked %s -> %s %s" % (n["id"], ln["kind"], ln["ref"])
-    ws_mutate(args, fn)
+    ws_mutate(args, fn, repair=bool(args.rm))
 
 
 def cmd_key(args):
@@ -1179,7 +1200,7 @@ def cmd_key(args):
         names_free(doc, [k], mine=n)
         uniq_add(n["keys"], k, norm_key)
         return "key %s -> %s" % (k, n["id"])
-    ws_mutate(args, fn)
+    ws_mutate(args, fn, repair=bool(args.rm))
 
 
 def cmd_own(args):
@@ -1746,8 +1767,8 @@ def cmd_tree(args):
         units = [c["progress"]["total"] and c["progress"]["done"] == c["progress"]["total"] for c in children]
         done = sum(1 for u in units if u) + sum(1 for p in counted if pr_installed(p, tracking))
         total = len(children) + len(counted)
-        for dc in docs:  # a doc is ONE deliverable: done only when all its checkboxes are checked (row shows 3/5)
-            done += dc["progress"]["done"] == dc["progress"]["total"]
+        for dc in docs:  # a doc is ONE deliverable: done only when every checkbox is checked AND no decision is
+            done += dc["state"] == "done"  # pending (the row still shows 3/5 checkboxes)
             total += 1
         if not total:
             done, total = (1 if n.get("state") == "done" else 0), 1

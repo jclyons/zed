@@ -110,7 +110,10 @@ pub struct Step {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct Deliverable {
-    /// `owner/repo#N`.
+    /// `pr` (default) or `doc`.
+    #[serde(default = "default_kind")]
+    pub kind: String,
+    /// `owner/repo#N` for a PR, the absolute file path for a doc.
     pub r#ref: String,
     #[serde(default)]
     pub title: String,
@@ -129,23 +132,63 @@ pub struct Deliverable {
     /// Why an unfiled PR is unfiled.
     #[serde(default)]
     pub reason: Option<String>,
+    /// A doc whose file exists and may be opened. Checked once when a refresh is parsed
+    /// (`Tree::parse`), never while drawing.
+    #[serde(skip)]
+    pub openable: bool,
 }
 
 impl Deliverable {
-    /// `#N` of the ref (the whole ref when it has no `#`).
+    pub(crate) fn check_doc(&mut self) {
+        self.openable = self.is_doc() && crate::rows::is_openable_doc(&self.r#ref);
+    }
+
+    pub fn is_doc(&self) -> bool {
+        self.kind == "doc"
+    }
+
+    /// `#N` of the ref (the whole ref when it has no `#`); a doc shows its file name.
     pub fn number_label(&self) -> &str {
+        if self.is_doc() {
+            return self.r#ref.rsplit('/').next().unwrap_or(&self.r#ref);
+        }
         match self.r#ref.rsplit_once('#') {
             Some((_, number)) => number,
             None => &self.r#ref,
         }
     }
 
-    /// The step that explains the state: the first one not done.
+    /// The step that explains the state: the first one that is not done. A step whose
+    /// state is unknown (e.g. "Installed ?" while installs are not tracked) never
+    /// explains anything: it is not work in progress.
     pub fn current_step(&self) -> Option<&Step> {
         self.steps
             .iter()
-            .find(|step| step.state != StepState::Done)
+            .find(|step| !matches!(step.state, StepState::Done | StepState::Unknown))
+            .or_else(|| {
+                self.steps
+                    .iter()
+                    .rev()
+                    .find(|step| step.state == StepState::Done)
+            })
             .or(self.steps.last())
+    }
+
+    /// The state to draw. The collector calls a PR "active" while its last step is
+    /// unknown; when nothing is in progress or blocked and the only open steps are
+    /// unknown, it is shown as unknown, not as in progress.
+    pub fn display_state(&self) -> StepState {
+        let open = |state| self.steps.iter().any(|step| step.state == state);
+        if self.state == StepState::Active
+            && open(StepState::Unknown)
+            && !open(StepState::Active)
+            && !open(StepState::Blocked)
+            && !open(StepState::Todo)
+        {
+            StepState::Unknown
+        } else {
+            self.state
+        }
     }
 }
 
@@ -208,6 +251,10 @@ pub struct ScopeInfo {
     pub resolved: std::collections::BTreeMap<String, Vec<String>>,
 }
 
+fn default_kind() -> String {
+    "pr".into()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -258,7 +305,22 @@ impl Tree {
             }
             None => return Err(ParseError::Garbage("no version field".into())),
         }
-        serde_json::from_value(value).map_err(|error| ParseError::Garbage(error.to_string()))
+        let mut tree: Self = serde_json::from_value(value)
+            .map_err(|error| ParseError::Garbage(error.to_string()))?;
+        tree.check_docs();
+        Ok(tree)
+    }
+
+    /// Looks at the disk once per parsed refresh: which doc deliverables can be opened.
+    fn check_docs(&mut self) {
+        fn node(n: &mut Node) {
+            for d in &mut n.deliverables {
+                d.check_doc();
+            }
+            n.children.iter_mut().for_each(node);
+        }
+        self.workstreams.iter_mut().for_each(node);
+        self.unfiled.iter_mut().for_each(Deliverable::check_doc);
     }
 }
 
