@@ -52,8 +52,7 @@ pub fn is_openable_doc(path: &str) -> bool {
 /// What a click on a deliverable row opens: a doc its file, a PR its URL.
 pub fn deliverable_target(d: &Deliverable) -> Option<OpenTarget> {
     if d.is_doc() {
-        return (d.error.is_none() && is_openable_doc(&d.r#ref))
-            .then(|| OpenTarget::File(d.r#ref.clone()));
+        return (d.error.is_none() && d.openable).then(|| OpenTarget::File(d.r#ref.clone()));
     }
     d.url
         .as_ref()
@@ -306,6 +305,45 @@ pub fn all_keys(tree: &Tree) -> HashSet<String> {
     out
 }
 
+/// A doc file in its own directory under the system temp dir, removed on drop (tests never
+/// touch the home directory and leave nothing behind).
+#[cfg(test)]
+pub(crate) struct TempDoc {
+    dir: std::path::PathBuf,
+    path: String,
+}
+
+#[cfg(test)]
+impl TempDoc {
+    pub(crate) fn new(name: &str) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "cpzed-d5-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join(name);
+        std::fs::write(&path, "# doc\n").expect("temp file");
+        Self {
+            path: path.to_string_lossy().into_owned(),
+            dir,
+        }
+    }
+
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
+}
+
+#[cfg(test)]
+impl Drop for TempDoc {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.dir).ok();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -505,15 +543,6 @@ mod tests {
         ));
     }
 
-    /// A real file under the system temp dir (tests never touch the home directory).
-    pub(crate) fn temp_file(name: &str) -> String {
-        let dir = std::env::temp_dir().join(format!("cpzed-d5-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let path = dir.join(name);
-        std::fs::write(&path, "# doc\n").expect("temp file");
-        path.to_string_lossy().into_owned()
-    }
-
     fn doc(kind: &str, reference: &str, url: Option<&str>, error: Option<&str>) -> Deliverable {
         let mut json = serde_json::json!({"kind": kind, "ref": reference, "title": "t"});
         if let Some(url) = url {
@@ -522,7 +551,9 @@ mod tests {
         if let Some(error) = error {
             json["error"] = error.into();
         }
-        serde_json::from_value(json).expect("deliverable")
+        let mut d: Deliverable = serde_json::from_value(json).expect("deliverable");
+        d.check_doc(); // what `Tree::parse` does once per refresh
+        d
     }
 
     #[test]
@@ -556,9 +587,13 @@ mod tests {
             );
         }
         assert!(deliverable_target(&doc("pr", "o/r#2", Some("HTTP://x/y"), None)).is_some());
-        let path = temp_file("design.md");
+        let temp = TempDoc::new("design.md");
+        let path = temp.path().to_string();
         let file = doc("doc", &path, None, None);
         assert_eq!(deliverable_target(&file), Some(OpenTarget::File(path)));
+        // The disk was looked at once (at parse): drawing never stats the file again.
+        drop(temp);
+        assert!(deliverable_target(&file).is_some());
         // Not openable: missing file, relative path, leading "-", control characters, a directory.
         let dir = std::env::temp_dir().to_string_lossy().into_owned();
         for bad in [
@@ -600,7 +635,8 @@ mod tests {
 
     #[test]
     fn rows_carry_the_click_targets() {
-        let doc_path = temp_file("a.md");
+        let temp = TempDoc::new("a.md");
+        let doc_path = temp.path().to_string();
         let tree = Tree::parse(
             &r#"{"version":2,"workstreams":[{"id":"w","level":"workstream","link":{"kind":"epic","ref":"CPZED-40"},
               "children":[{"id":"t","level":"task","link":{"kind":"ticket","ref":"not a key"},

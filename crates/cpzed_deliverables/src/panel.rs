@@ -1782,28 +1782,21 @@ mod tests {
           {"kind":"doc","ref":"DOCPATH","title":"d5-doc.md","progress":{"done":1,"total":2},"state":"active","steps":[]}],
          "children":[]}]}],"unfiled":[]}"#;
 
-    /// A real doc file under the system temp dir (no home directory involved).
-    fn d5_doc() -> String {
-        let dir = std::env::temp_dir().join(format!("cpzed-d5-panel-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let path = dir.join("d5-doc.md");
-        std::fs::write(&path, "# doc\n").expect("temp file");
-        path.to_string_lossy().into_owned()
-    }
-
-    fn d5_tree() -> String {
-        D5_TREE.replace("DOCPATH", &d5_doc())
+    fn d5_tree(doc: &crate::rows::TempDoc) -> String {
+        D5_TREE.replace("DOCPATH", doc.path())
     }
 
     /// Opens everything and records what a click opens (no browser, no workspace).
-    fn d5_panel(
-        cx: &mut TestAppContext,
+    fn d5_panel<'a>(
+        cx: &'a mut TestAppContext,
+        doc: &crate::rows::TempDoc,
     ) -> (
         Entity<DeliverablesPanel>,
         Arc<std::sync::Mutex<Vec<OpenTarget>>>,
-        &mut gpui::VisualTestContext,
+        &'a mut gpui::VisualTestContext,
     ) {
-        let (store, _, _) = setup(cx, |_| Ok(d5_tree()));
+        let tree = d5_tree(doc);
+        let (store, _, _) = setup(cx, move |_| Ok(tree.clone()));
         let (panel, cx) =
             cx.add_window_view(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
         let opened: Arc<std::sync::Mutex<Vec<OpenTarget>>> = Default::default();
@@ -1838,7 +1831,8 @@ mod tests {
     async fn a_click_on_a_pr_row_opens_its_url_a_doc_row_its_file_and_a_chip_its_ticket(
         cx: &mut TestAppContext,
     ) {
-        let (panel, opened, cx) = d5_panel(cx);
+        let temp = crate::rows::TempDoc::new("d5-doc.md");
+        let (panel, opened, cx) = d5_panel(cx, &temp);
         cx.simulate_resize(gpui::size(px(360.), px(400.)));
         cx.run_until_parked();
         let pr = row_index(&panel, cx, |r| {
@@ -1861,7 +1855,7 @@ mod tests {
             *opened.lock().unwrap(),
             [
                 OpenTarget::Url("https://github.com/jclyons/zed/pull/7".into()),
-                OpenTarget::File(d5_doc()),
+                OpenTarget::File(temp.path().to_string()),
             ],
             "the chip's ref is not a Jira key, so it has no target"
         );
@@ -1871,9 +1865,9 @@ mod tests {
     async fn a_jira_chip_click_opens_the_ticket_and_the_chevron_toggles_the_step_list(
         cx: &mut TestAppContext,
     ) {
-        let (store, _, _) = setup(cx, |_| {
-            Ok(d5_tree().replace("not-a-jira-key-just-long-text", "CPZED-40"))
-        });
+        let temp = crate::rows::TempDoc::new("d5-doc.md");
+        let tree = d5_tree(&temp).replace("not-a-jira-key-just-long-text", "CPZED-40");
+        let (store, _, _) = setup(cx, move |_| Ok(tree.clone()));
         let (panel, cx) =
             cx.add_window_view(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
         let opened: Arc<std::sync::Mutex<Vec<OpenTarget>>> = Default::default();
@@ -1936,7 +1930,8 @@ mod tests {
     async fn pr_rows_keep_a_fixed_right_side_and_chips_stay_capped_at_narrow_widths(
         cx: &mut TestAppContext,
     ) {
-        let (panel, _, cx) = d5_panel(cx);
+        let temp = crate::rows::TempDoc::new("d5-doc.md");
+        let (panel, _, cx) = d5_panel(cx, &temp);
         let pr = row_index(&panel, cx, |r| {
             matches!(r, Row::Deliverable { doc: false, .. })
         });
@@ -1988,7 +1983,9 @@ mod tests {
     async fn pinned_stays_on_its_thread_and_following_switches_with_the_selection(
         cx: &mut TestAppContext,
     ) {
-        let (store, _, _, log) = setup_logged(cx, |_| Ok(d5_tree()));
+        let temp = crate::rows::TempDoc::new("d5-doc.md");
+        let tree = d5_tree(&temp);
+        let (store, _, _, log) = setup_logged(cx, move |_| Ok(tree.clone()));
         let (panel, cx) =
             cx.add_window_view(|window, cx| DeliverablesPanel::new(store.clone(), window, cx));
         panel.update_in(cx, |panel, window, cx| {

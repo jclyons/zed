@@ -132,9 +132,17 @@ pub struct Deliverable {
     /// Why an unfiled PR is unfiled.
     #[serde(default)]
     pub reason: Option<String>,
+    /// A doc whose file exists and may be opened. Checked once when a refresh is parsed
+    /// (`Tree::parse`), never while drawing.
+    #[serde(skip)]
+    pub openable: bool,
 }
 
 impl Deliverable {
+    pub(crate) fn check_doc(&mut self) {
+        self.openable = self.is_doc() && crate::rows::is_openable_doc(&self.r#ref);
+    }
+
     pub fn is_doc(&self) -> bool {
         self.kind == "doc"
     }
@@ -297,7 +305,22 @@ impl Tree {
             }
             None => return Err(ParseError::Garbage("no version field".into())),
         }
-        serde_json::from_value(value).map_err(|error| ParseError::Garbage(error.to_string()))
+        let mut tree: Self = serde_json::from_value(value)
+            .map_err(|error| ParseError::Garbage(error.to_string()))?;
+        tree.check_docs();
+        Ok(tree)
+    }
+
+    /// Looks at the disk once per parsed refresh: which doc deliverables can be opened.
+    fn check_docs(&mut self) {
+        fn node(n: &mut Node) {
+            for d in &mut n.deliverables {
+                d.check_doc();
+            }
+            n.children.iter_mut().for_each(node);
+        }
+        self.workstreams.iter_mut().for_each(node);
+        self.unfiled.iter_mut().for_each(Deliverable::check_doc);
     }
 }
 

@@ -920,7 +920,7 @@ stage_collector() { # stage (not commit) the real collector so the next mkpr com
   mkdir -p "$E/repo/script"; cp "$SRC/../cpzed-deliverables" "$E/repo/script/cpzed-deliverables"
   ( cd "$E/repo" && git add script/cpzed-deliverables ) >/dev/null 2>&1
 }
-d1d_tree() { # runs the INSTALLED collector (via the symlink) with a fake gh; prints "<install_tracking> <Released (installed) step state>"
+d1d_tree() { # runs the INSTALLED collector (via the symlink) with a fake gh; prints "<install_tracking> <Installed step state>"
   mkdir -p "$E/dhome" "$E/dbin"; ln -sf "$SRC/../cpzed-deliverables-tests/fake-gh" "$E/dbin/gh"
   python3 -I - "$E/gh-data.json" "$COMMIT" <<'PYEOF'
 import json, sys
