@@ -1827,3 +1827,129 @@ async fn test_header_total_counts_blocked_sessions_and_renders(cx: &mut TestAppC
     refresh(&sidebar, &mut cx);
     assert_eq!(total(&mut cx), 1);
 }
+
+// CPZED-D4b glue (CPZED-68): the collector host comes from the OPEN terminals' saved attach
+// commands only. Two open ssh threads plus a leftover local state of a closed thread keep the
+// host; an open local thread clears it. Reads the pure `desired_collector_host`, never the
+// process-global host, so parallel tests cannot interfere. Runs on a FakeFs and an in-memory db.
+#[gpui::test]
+async fn test_collector_host_follows_open_terminals_only(cx: &mut TestAppContext) {
+    use agent_ui::terminal_restore_store::{TerminalRestoreState, TerminalRestoreStore};
+    init(cx);
+    let fs = new_fs(cx).await;
+    let (_mw, _sidebar, mut vcx) = open_window(cx, &fs).await;
+    let restore = vcx.update(|_, cx| TerminalRestoreStore::init(cx));
+    let set_command = |vcx: &mut VisualTestContext, id: &str, command: &str| {
+        restore.update(vcx, |store, cx| {
+            store.set(
+                id,
+                TerminalRestoreState {
+                    init_command: Some(command.to_string()),
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+    };
+    let ssh = |id: &str| format!(r#"ssh -t studio 'zsh -lc "claude attach {id}"'"#);
+    let host =
+        |vcx: &mut VisualTestContext| vcx.update(|_, cx| badges_ui::desired_collector_host(cx));
+
+    let one = add_terminal(&mut vcx, "one", "/project-a", 10);
+    let two = add_terminal(&mut vcx, "two", "/project-a", 20);
+    set_command(&mut vcx, &one.to_string(), &ssh("aaaa1111"));
+    set_command(&mut vcx, &two.to_string(), &ssh("bbbb2222"));
+    // A leftover local state of a thread that is no longer open.
+    set_command(&mut vcx, "closed-thread-id", "claude attach cccc3333");
+    assert_eq!(host(&mut vcx), Some(Some("studio".to_string())));
+
+    // An open local thread turns the host off.
+    let three = add_terminal(&mut vcx, "three", "/project-a", 30);
+    set_command(&mut vcx, &three.to_string(), "claude attach dddd4444");
+    assert_eq!(host(&mut vcx), Some(None));
+}
+
+// CPZED-70: the sidebar tells the Deliverables panel which thread is selected: the same id set as
+// "Show in Deliverables" (self + live descendants), once per SETTLED selection change (debounced).
+// FakeFs + in-memory db; the panel itself is covered by its own tests in cpzed_deliverables.
+#[gpui::test]
+async fn test_selection_change_follows_once_after_the_debounce(cx: &mut TestAppContext) {
+    use agent_ui::terminal_restore_store::{TerminalRestoreState, TerminalRestoreStore};
+    init(cx);
+    let fs = new_fs(cx).await;
+    let (mw, sidebar, mut vcx) = open_window(cx, &fs).await;
+    let restore = vcx.update(|_, cx| TerminalRestoreStore::init(cx));
+    let parent = add_terminal(&mut vcx, "parent", "/project-a", 10);
+    let child = add_terminal(&mut vcx, "child", "/project-a", 20);
+    let other = add_terminal(&mut vcx, "other", "/project-a", 30);
+    for (id, session) in [
+        (parent, "aaaa1111"),
+        (child, "bbbb2222"),
+        (other, "cccc3333"),
+    ] {
+        restore.update(&mut vcx, |store, cx| {
+            store.set(
+                &id.to_string(),
+                TerminalRestoreState {
+                    init_command: Some(format!("claude attach {session}")),
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+    }
+    edit(&mut vcx, |store, cx| {
+        store
+            .set_parent(&key(child), Some(&key(parent)), cx)
+            .unwrap();
+    });
+    let workspace = mw.read_with(&vcx, |mw, _| mw.workspace().clone());
+    let select = |vcx: &mut VisualTestContext, id: TerminalId| {
+        let workspace = workspace.clone();
+        sidebar.update(vcx, |sidebar, cx| {
+            sidebar.active_entry = Some(ActiveEntry::Terminal {
+                terminal_id: id,
+                workspace,
+            });
+            cx.notify();
+        });
+    };
+    let runs = |vcx: &mut VisualTestContext| {
+        sidebar.read_with(vcx, |sidebar, _| sidebar.hierarchy.follow_runs.clone())
+    };
+    let settle = |vcx: &mut VisualTestContext| {
+        vcx.executor().advance_clock(hierarchy_ui::FOLLOW_DEBOUNCE);
+        vcx.run_until_parked();
+    };
+
+    // A burst of selection changes: nothing runs before the debounce, one run after it, for the
+    // selection that settled.
+    select(&mut vcx, other);
+    select(&mut vcx, child);
+    select(&mut vcx, parent);
+    vcx.run_until_parked();
+    assert!(runs(&mut vcx).is_empty(), "ran before the debounce");
+    settle(&mut vcx);
+    let after_burst = runs(&mut vcx);
+    assert_eq!(after_burst.len(), 1, "{after_burst:?}");
+    assert_eq!(after_burst[0].0, "parent");
+    let mut sessions = after_burst[0].1.clone();
+    sessions.sort();
+    assert_eq!(
+        sessions,
+        ["aaaa1111", "bbbb2222"],
+        "self + live descendants"
+    );
+
+    // Repainting without a selection change never re-runs.
+    sidebar.update(&mut vcx, |_, cx| cx.notify());
+    settle(&mut vcx);
+    assert_eq!(runs(&mut vcx).len(), 1);
+
+    // A new selection runs once more, with its own id set.
+    select(&mut vcx, other);
+    settle(&mut vcx);
+    let all = runs(&mut vcx);
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[1], ("other".to_string(), vec!["cccc3333".to_string()]));
+}
