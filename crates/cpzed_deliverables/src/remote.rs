@@ -106,6 +106,13 @@ const KEPT_O_KEYS: &[&str] = &[
     "hostname",
     "hostkeyalias",
     "userknownhostsfile",
+    // Harmless connection tuning (reviewed, CPZED-D4b). Nothing here runs a command,
+    // forwards a port or reads another config file.
+    "stricthostkeychecking",
+    "serveraliveinterval",
+    "serveralivecountmax",
+    "compression",
+    "addkeystoagent",
 ];
 const DROPPED_O_KEYS: &[&str] = &["batchmode", "connecttimeout"];
 
@@ -319,6 +326,22 @@ pub fn sole_host<'a>(
     sole
 }
 
+/// `sole_host` over the saved restore states `(terminal id, init command)` of the OPEN
+/// terminals only: a closed or orphaned state (no id in `open`) is ignored.
+pub fn sole_open_host<'a>(
+    states: impl IntoIterator<Item = (&'a str, &'a str)>,
+    open: impl Fn(&str) -> bool,
+    is_local_attach: impl Fn(&str) -> bool,
+) -> Option<String> {
+    sole_host(
+        states
+            .into_iter()
+            .filter(|(id, _)| open(id))
+            .map(|(_, command)| command),
+        is_local_attach,
+    )
+}
+
 /// Merges the JSON trees several hosts printed into one: the first is the base;
 /// later workstreams (by `id`), unfiled PRs (by `ref`) and `scope.resolved` entries
 /// are added when missing; `stale` is true when any is.
@@ -433,7 +456,7 @@ mod tests {
         let a = parse_ssh_attach(
             "ssh -t -p 2222 -J jump.example -l bob -i ~/.ssh/k -o StrictHostKeyChecking=no studio 'claude attach a1'",
         );
-        assert_eq!(a, None, "StrictHostKeyChecking is not on the kept list");
+        assert!(a.is_some(), "StrictHostKeyChecking is a harmless option");
         let a = parse_ssh_attach(
             "ssh -t -p 2222 -J jump.example -l bob -i ~/.ssh/k -o BatchMode=yes -o Port=22 studio 'claude attach a1'",
         )
@@ -466,11 +489,60 @@ mod tests {
             "ssh -p abc studio 'claude attach a1'",
             "ssh -J -oX=1 studio 'claude attach a1'",
             "ssh -i 'a b' studio 'claude attach a1'",
+            "ssh -o ForwardAgent=yes studio 'claude attach a1'",
+            "ssh -o RemoteCommand=x studio 'claude attach a1'",
+            "ssh -o PermitLocalCommand=yes studio 'claude attach a1'",
+            "ssh -o LocalForward=1:h:2 studio 'claude attach a1'",
+            "ssh -o RemoteForward=1:h:2 studio 'claude attach a1'",
+            "ssh -o DynamicForward=1080 studio 'claude attach a1'",
+            "ssh -o Include=/etc/x studio 'claude attach a1'",
+            "ssh -o Match=all studio 'claude attach a1'",
+            "ssh -o Compression=$(id) studio 'claude attach a1'",
         ] {
             assert_eq!(parse_ssh_attach(bad), None, "{bad}");
         }
         assert!(!is_valid_host("studio\u{1f}-o\u{1f}ProxyCommand=x"));
         assert!(!is_valid_host("studio\u{1f}-p"));
+    }
+
+    #[test]
+    fn a_closed_local_attach_does_not_turn_the_host_off() {
+        let local = |c: &str| c.starts_with("claude attach");
+        let states = [
+            ("open1", "ssh -t studio 'claude attach a1'"),
+            ("open2", "ssh -t studio 'claude attach a2'"),
+            ("closed", "claude attach zz9"),
+        ];
+        let open = |id: &str| id.starts_with("open");
+        assert_eq!(
+            sole_open_host(states, open, local).as_deref(),
+            Some("studio")
+        );
+        // The same states with the local one open: no single host.
+        assert_eq!(sole_open_host(states, |_| true, local), None);
+        // Nothing open: none.
+        assert_eq!(sole_open_host(states, |_| false, local), None);
+    }
+
+    #[test]
+    fn each_harmless_o_option_is_parsed_and_passed_through() {
+        for option in [
+            "StrictHostKeyChecking=accept-new",
+            "UserKnownHostsFile=/dev/null",
+            "ServerAliveInterval=30",
+            "ServerAliveCountMax=3",
+            "Compression=yes",
+            "IdentitiesOnly=yes",
+            "AddKeysToAgent=yes",
+            "Port=2222",
+            "User=bob",
+            "HostName=h.example",
+        ] {
+            let command = format!("ssh -t -o {option} studio 'claude attach a1'");
+            let a = parse_ssh_attach(&command).unwrap_or_else(|| panic!("{option} must parse"));
+            assert_eq!(target_options(&a.host), ["-o", option], "{option}");
+            assert!(is_valid_host(&a.host), "{option}");
+        }
     }
 
     #[test]
