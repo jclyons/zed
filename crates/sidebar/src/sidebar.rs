@@ -1065,6 +1065,8 @@ impl Sidebar {
         }
 
         badges_ui::init_task_chips(&multi_workspace, cx);
+        cx.observe_self(|this, cx| this.follow_selection_in_deliverables(cx))
+            .detach();
 
         let channels_with_threads = channels_with_threads(cx);
         cx.spawn(async move |this, cx| {

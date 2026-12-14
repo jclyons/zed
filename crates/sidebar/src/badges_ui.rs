@@ -47,17 +47,19 @@ pub(crate) fn init_task_chips<T: 'static>(
 /// differ). Closed or orphaned saved restore states are ignored (CPZED-D4b), so a
 /// leftover local `claude attach` no longer turns the host off.
 pub(crate) fn sync_collector_host(cx: &App) {
-    let Some(restore) = agent_ui::terminal_restore_store::TerminalRestoreStore::try_global(cx)
-    else {
-        return;
-    };
+    if let Some(host) = desired_collector_host(cx) {
+        cpzed_deliverables::set_collector_host(host);
+    }
+}
+
+/// What `sync_collector_host` sets: `None` = leave the host as it is (a store is missing),
+/// `Some(host)` = set it (`Some(None)` clears it).
+pub(crate) fn desired_collector_host(cx: &App) -> Option<Option<String>> {
+    let restore = agent_ui::terminal_restore_store::TerminalRestoreStore::try_global(cx)?;
     // Open terminals are exactly the ones the metadata store still lists. Without the
     // store (nothing is known to be open) leave the host as it is.
-    let Some(metadata) =
-        agent_ui::terminal_thread_metadata_store::TerminalThreadMetadataStore::try_global(cx)
-    else {
-        return;
-    };
+    let metadata =
+        agent_ui::terminal_thread_metadata_store::TerminalThreadMetadataStore::try_global(cx)?;
     let open: std::collections::HashSet<String> = metadata
         .read(cx)
         .entries()
@@ -68,13 +70,13 @@ pub(crate) fn sync_collector_host(cx: &App) {
         .states()
         .filter_map(|(id, state)| Some((id.clone(), state.init_command.clone()?)))
         .collect();
-    cpzed_deliverables::set_collector_host(cpzed_deliverables::sole_open_host(
+    Some(cpzed_deliverables::sole_open_host(
         states
             .iter()
             .map(|(id, command)| (id.as_str(), command.as_str())),
         |id| open.contains(id),
         |command| agent_ui::terminal_restore::attach_target(command).is_some(),
-    ));
+    ))
 }
 
 /// D7: the task chip of a terminal row, from the row's saved `claude attach <id>`.

@@ -280,6 +280,12 @@ class Extras(Base):
         it = self._ticket_item("CPZED-W4b: thing")
         self.assertEqual((it["ticket"], it["ticket_source"]), ("CPZED-W4b", "title"))
 
+    def test_ticket_project_must_be_upper_case(self):
+        it = self._ticket_item("cpzed-5: thing")
+        self.assertIsNone(it["ticket"])
+        it = self._ticket_item("Cpzed-5: thing")
+        self.assertEqual(it["ticket"], None)
+
     def test_load_refs_callable_without_session(self):
         import importlib.machinery, importlib.util
         self.set_data({"prs": {"jclyons/zed#11": pr_node(11, "CPZED-X: y")}, "branches": {}})
@@ -1315,6 +1321,31 @@ class DocsAndJira(Tree):
         self.assertEqual(len(calls), 2)
         self.assertNotIn("CPZED-2", calls[1].split("--fields")[0])  # Done is frozen, never re-asked
         self.assertIn("CPZED-1", calls[1])
+
+    def test_jira_pending_match_is_on_whole_keys_only(self):
+        # CPZED-7 / CPZED-77 are substrings of the longer keys named in the pending file.
+        with open(self.pending, "w") as f:
+            f.write("1. create CPZED-770 (placeholder)\n2. create XCPZED-78 later\n3. create CPZED-79-b (new)\n"
+                    "4. create CPZED-80 (placeholder)\n")
+        self.ws("add", "w", "--title", "w")
+        for i, key in enumerate(["CPZED-7", "CPZED-77", "CPZED-78", "CPZED-79", "CPZED-80"]):
+            self.task("t%d" % i, "w", "--link", "ticket:" + key)
+        out = self.tree("--all")
+        reasons = [self.find(out, "t%d" % i)["link"].get("reason") for i in range(5)]
+        self.assertEqual(reasons, ["not found in Jira"] * 4 + ["queued"])
+
+    def test_four_or_more_keys_go_in_one_batched_call(self):
+        self.ws("add", "w", "--title", "w")
+        keys = ["CPZED-%d" % n for n in (9, 3, 12, 5, 1)]
+        for i, key in enumerate(keys):
+            self.task("t%d" % i, "w", "--link", "ticket:" + key)
+        self.set_acli({k: ["In Progress", "indeterminate"] for k in keys})
+        out = self.tree("--all")
+        calls = self.acli_calls()
+        self.assertEqual(len(calls), 1)
+        self.assertIn("key in (%s)" % ",".join(sorted(keys)), calls[0])
+        self.assertIn("--limit 5", calls[0])
+        self.assertEqual([self.find(out, "t%d" % i)["link"]["status"] for i in range(5)], ["In Progress"] * 5)
 
     def test_failure_after_success_keeps_last_status_stale(self):
         self.seed_task("--link", "ticket:CPZED-1")

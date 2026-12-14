@@ -40,10 +40,6 @@ fn tab_underline(active: bool, colors: &theme::ThemeColors) -> gpui::Hsla {
     }
 }
 
-/// The pin/follow toggle is hidden until the sidebar calls `follow_thread` on a selection change
-/// (a separate ticket): until then it would change nothing.
-const FOLLOW_TOGGLE_SHOWN: bool = false;
-
 const PANEL_KEY: &str = "DeliverablesPanel";
 
 /// Which tree the panel shows.
@@ -401,6 +397,11 @@ fn progress_text(progress: &Progress) -> SharedString {
     progress.label().into()
 }
 
+/// Tooltip of a node row's right side: the state word and the n/m count in full.
+fn node_state_tip(state_text: &str, progress: &Progress) -> SharedString {
+    format!("{state_text}: {}", progress.label()).into()
+}
+
 fn node_glyph(state: NodeState) -> (IconName, &'static str) {
     match state {
         NodeState::Done => (IconName::Check, "done"),
@@ -590,9 +591,13 @@ impl DeliverablesPanel {
                             )
                             .child(
                                 h_flex()
+                                    .id(SharedString::from(format!("node-state-{index}")))
+                                    .debug_selector(|| format!("node-state-{index}"))
                                     .flex_shrink(1.)
                                     .min_w_0()
                                     .gap_1()
+                                    // The state text collapses first when narrow: say it in full here.
+                                    .tooltip(Tooltip::text(node_state_tip(&state_text, &progress)))
                                     .child(
                                         // Gives way first (down to nothing) when the panel is narrow.
                                         div()
@@ -1036,7 +1041,7 @@ impl Render for DeliverablesPanel {
                         )
                     })
                     .child(div().flex_1())
-                    .when(thread_view && FOLLOW_TOGGLE_SHOWN, |this| {
+                    .when(thread_view, |this| {
                         // Pin (stay on this thread) or follow the sidebar selection.
                         this.child(
                             IconButton::new(
@@ -1315,6 +1320,12 @@ mod tests {
             cx.simulate_resize(gpui::size(px(width), px(400.)));
             cx.run_until_parked();
             let count = cx.debug_bounds("count-0").expect("count drawn");
+            // CPZED-68: the tooltip's hover target (state + bar + count) is drawn at every width,
+            // even when the state text itself has collapsed.
+            let target = cx
+                .debug_bounds("node-state-0")
+                .expect("state tooltip target");
+            assert!(target.size.width > px(0.) && target.right() <= px(width));
             let title = cx.debug_bounds("title-0").expect("title drawn");
             assert!(
                 count.right() <= px(width),
@@ -1977,6 +1988,15 @@ mod tests {
             let row = cx.debug_bounds("row-0").expect("row");
             assert!(row.size.height < px(60.), "{width}px: row wrapped {row:?}");
         }
+    }
+
+    #[test]
+    fn the_node_tooltip_says_the_state_and_the_count_in_full() {
+        let progress = Progress { done: 3, total: 5 };
+        assert_eq!(
+            node_state_tip("building", &progress).as_ref(),
+            "building: 3/5"
+        );
     }
 
     #[gpui::test]

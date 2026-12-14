@@ -633,6 +633,34 @@ mod tests {
         }
     }
 
+    // The "not openable" cases only count when the FILE EXISTS: the path rules alone must refuse.
+    // Everything lives in a temp dir (nothing touches HOME).
+    #[test]
+    fn an_existing_file_is_still_refused_for_a_relative_path_a_control_char_or_a_collector_error() {
+        // Relative path to a file that exists (cargo runs tests in the crate dir).
+        assert!(std::path::Path::new("Cargo.toml").is_file());
+        assert_eq!(
+            deliverable_target(&doc("doc", "Cargo.toml", None, None)),
+            None
+        );
+        // Control character in the name of a file that exists.
+        let dir = std::env::temp_dir().join(format!("cpzed-d5b-ctl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let weird = dir.join("a\u{7}b.md");
+        std::fs::write(&weird, "x").expect("temp file");
+        let weird = weird.to_string_lossy().into_owned();
+        assert!(std::path::Path::new(&weird).is_file());
+        assert_eq!(deliverable_target(&doc("doc", &weird, None, None)), None);
+        assert!(!is_openable_doc(&weird));
+        // A doc the collector reports an error for is not opened, even though the file exists.
+        let temp = TempDoc::new("e.md");
+        let ok = doc("doc", temp.path(), None, None);
+        assert!(deliverable_target(&ok).is_some());
+        let with_error = doc("doc", temp.path(), None, Some("unreadable"));
+        assert_eq!(deliverable_target(&with_error), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn rows_carry_the_click_targets() {
         let temp = TempDoc::new("a.md");

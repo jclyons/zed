@@ -73,8 +73,19 @@ pub(crate) struct HierarchyUi {
     pub seen_rows: Vec<RowKey>,
     /// The drop indicator while a drag is over a row (S4).
     pub drop_preview: Option<super::hierarchy_dnd::DropPreview>,
+    /// CPZED-70: the row the Deliverables Thread view was last told to follow.
+    pub followed: Option<RowKey>,
+    /// The pending (debounced) follow; replacing it cancels the previous one.
+    pub follow_task: Option<gpui::Task<()>>,
+    /// Test seam: every settled follow, as (title, session ids).
+    #[cfg(test)]
+    pub follow_runs: Vec<(String, Vec<String>)>,
     pub _store_subscription: Subscription,
 }
+
+/// CPZED-70: a burst of selection changes (arrow keys, fast clicks) runs the collector once,
+/// for the selection that settled.
+pub(crate) const FOLLOW_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(150);
 
 pub(crate) fn group_key(key: &ProjectGroupKey) -> GroupKey {
     let host = key.host().map(|host| host.display_name());
@@ -469,6 +480,10 @@ impl Sidebar {
             notice: None,
             seen_rows: Vec::new(),
             drop_preview: None,
+            followed: None,
+            follow_task: None,
+            #[cfg(test)]
+            follow_runs: Vec::new(),
             _store_subscription: subscription,
         }
     }
@@ -1094,6 +1109,20 @@ impl Sidebar {
     }
 
     fn show_in_deliverables(&mut self, key: &RowKey, window: &mut Window, cx: &mut Context<Self>) {
+        let (title, sessions) = self.deliverables_target(key, cx);
+        crate::badges_ui::sync_collector_host(cx);
+        let Some(workspace) = self
+            .multi_workspace
+            .upgrade()
+            .map(|multi| multi.read(cx).workspace().clone())
+        else {
+            return;
+        };
+        cpzed_deliverables::show_thread(&workspace, title, sessions, window, cx);
+    }
+
+    /// The title and collector session ids ("self + live descendants") of a thread row.
+    fn deliverables_target(&self, key: &RowKey, cx: &App) -> (String, Vec<String>) {
         let title = self
             .visible_row_titles()
             .into_iter()
@@ -1102,9 +1131,9 @@ impl Sidebar {
             .unwrap_or_default();
         let parents = self.hierarchy.store.read(cx).hierarchy().parents.clone();
         let restore = agent_ui::terminal_restore_store::TerminalRestoreStore::try_global(cx);
-        // A CLOSED thread's own session is not included (ended sub-threads roll up only
-        // in the global view); its live children still are. Open terminals are exactly
-        // the ones the metadata store still lists.
+        // A CLOSED thread's own session is not included (ended sub-threads roll up
+        // only in the global view); its live children still are. Open terminals are
+        // exactly the ones the metadata store still lists.
         let live: HashSet<RowKey> =
             agent_ui::terminal_thread_metadata_store::TerminalThreadMetadataStore::try_global(cx)
                 .map(|store| {
@@ -1129,15 +1158,47 @@ impl Sidebar {
                 }),
             RowKey::Terminal(_) | RowKey::Thread(_) => None,
         });
-        crate::badges_ui::sync_collector_host(cx);
-        let Some(workspace) = self
-            .multi_workspace
-            .upgrade()
-            .map(|multi| multi.read(cx).workspace().clone())
-        else {
+        (title, sessions)
+    }
+
+    /// CPZED-70: the row the sidebar currently has selected (its active thread/terminal).
+    fn selected_row_key(&self) -> Option<RowKey> {
+        match self.active_entry.as_ref()? {
+            ActiveEntry::Thread { thread_id, .. } => Some(thread_key(*thread_id)),
+            ActiveEntry::Terminal { terminal_id, .. } => Some(terminal_key(*terminal_id)),
+        }
+    }
+
+    /// CPZED-70: called whenever the sidebar changes. When the selection moved to another row,
+    /// (re)starts the debounce; after it settles the Deliverables panel (if it is set to follow)
+    /// switches its Thread view to that row's thread. One run per settled selection change.
+    pub(crate) fn follow_selection_in_deliverables(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.selected_row_key() else {
             return;
         };
-        cpzed_deliverables::show_thread(&workspace, title, sessions, window, cx);
+        if self.hierarchy.followed.as_ref() == Some(&key) {
+            return;
+        }
+        self.hierarchy.followed = Some(key.clone());
+        self.hierarchy.follow_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(FOLLOW_DEBOUNCE).await;
+            this.update(cx, |this, cx| {
+                let (title, sessions) = this.deliverables_target(&key, cx);
+                crate::badges_ui::sync_collector_host(cx);
+                #[cfg(test)]
+                this.hierarchy
+                    .follow_runs
+                    .push((title.clone(), sessions.clone()));
+                if let Some(workspace) = this
+                    .multi_workspace
+                    .upgrade()
+                    .map(|multi| multi.read(cx).workspace().clone())
+                {
+                    cpzed_deliverables::follow_thread(&workspace, title, sessions, cx);
+                }
+            })
+            .ok();
+        }));
     }
 
     /// Append the hierarchy block to a row's context menu.
